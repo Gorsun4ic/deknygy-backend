@@ -1,9 +1,13 @@
-import { Injectable, Logger } from '@nestjs/common';
+import { Injectable, Logger, Optional } from '@nestjs/common';
 import { Cron, CronExpression } from '@nestjs/schedule';
 import { StatsService } from '../analytics/services/stats/stats.service';
 import { GoogleSheetsService } from '../analytics/services/stats/update_csv.service';
 import { BotReportsService } from '../webhooks/bot.reports.service';
 import { IDailyStats } from '../common/interfaces/api/stats';
+import {
+  StoreHealthService,
+  type SmokeTestOptions,
+} from '../health-check/store-health.service';
 
 @Injectable()
 export class TasksService {
@@ -15,11 +19,12 @@ export class TasksService {
     private readonly statsService: StatsService,
     private readonly googleSheetsService: GoogleSheetsService,
     private readonly botReportsService: BotReportsService,
+    @Optional() private readonly storeHealthService?: StoreHealthService,
   ) {}
 
   private async updateGoogleSheets(stats) {
     if (!this.SHEET_NAME || !this.JSON_KEYFILE || !this.SPREADSHEET_ID) {
-      throw new Error('Google sheet credentials are not set');
+      return;
     }
     await this.googleSheetsService.updateOrAddTableRow(
       this.SPREADSHEET_ID,
@@ -86,15 +91,22 @@ export class TasksService {
     }
   }
 
-  // Monthly report
+  // Monthly report (runs on the 1st at 00:00 for the previous completed calendar month)
   @Cron(CronExpression.EVERY_1ST_DAY_OF_MONTH_AT_MIDNIGHT, {
     name: 'sendMonthlyReport',
     timeZone: 'Europe/Kyiv',
   })
-  async sendMonthlyReport() {
-    const year = new Date().getFullYear();
-    const month = new Date().getMonth();
-    this.logger.log('Sending monthly report');
+  async sendMonthlyReport(referenceDate: Date = new Date()) {
+    const previousMonthDate = new Date(
+      referenceDate.getFullYear(),
+      referenceDate.getMonth() - 1,
+      1,
+    );
+    const year = previousMonthDate.getFullYear();
+    const month = previousMonthDate.getMonth();
+    this.logger.log(
+      `Sending monthly report for ${year}-${String(month + 1).padStart(2, '0')}`,
+    );
     try {
       const stats = await this.statsService.getMonthlyReport(year, month);
       try {
@@ -105,5 +117,29 @@ export class TasksService {
     } catch (error) {
       this.logger.error('Error sending monthly report', error);
     }
+  }
+
+  // Bookstore source-health smoke test (every 6 hours)
+  @Cron('0 */6 * * *', {
+    name: 'storeHealthSmokeTest',
+    timeZone: 'Europe/Kyiv',
+  })
+  async runStoreHealthSmokeTest(options?: SmokeTestOptions) {
+    if (!this.storeHealthService) {
+      this.logger.warn(
+        'StoreHealthService is not registered; skipping smoke test',
+      );
+      return null;
+    }
+    try {
+      return await this.storeHealthService.runSmokeTest(options);
+    } catch (error) {
+      this.logger.error('Error running store health smoke test', error);
+      return null;
+    }
+  }
+
+  getLatestStoreHealthReport() {
+    return this.storeHealthService?.getLatestReport() ?? null;
   }
 }

@@ -17,4 +17,6 @@ export interface IBookInfo {
   publisher?: string | null;
   optionId?: number;
   _titleSimilarity?: number;
+  isCachedPrice?: boolean;
+  cachedAt?: string;
 }

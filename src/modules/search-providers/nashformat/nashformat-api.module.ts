@@ -1,9 +1,9 @@
 import { Logger, Module } from '@nestjs/common';
-import { HttpModule } from '@nestjs/axios';
+import { ResilientHttpModule } from '../../common/http/resilient-http.module';
 import { NashformatApiService } from './nashformat-api.service';
 
 @Module({
-  imports: [HttpModule],
+  imports: [ResilientHttpModule],
   providers: [NashformatApiService, Logger],
   exports: [NashformatApiService],
 })

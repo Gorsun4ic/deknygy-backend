@@ -7,22 +7,30 @@ datasource db {
 }
 
 model Book {
-  id        Int       @id @default(autoincrement())
-  title     String
-  link      String    @unique
-  available Boolean   @default(false)
-  query     Query?    @relation(fields: [queryId], references: [id])
-  queryId   Int?
-  store     Store     @relation(fields: [storeId], references: [id])
-  storeId   Int
-  format    Format    @relation(fields: [formatId], references: [id])
-  formatId  Int
-  prices    BookPrice[]
-  cacheLogs CacheLog[]
-  viewedBooks ViewedBook[]
+  id              Int       @id @default(autoincrement())
+  title           String
+  normalizedTitle String?
+  author          String?
+  isbn            String?
+  publisher       String?
+  link            String    @unique
+  available       Boolean   @default(false)
+  updatedAt       DateTime  @default(now()) @updatedAt
+  query           Query?    @relation(fields: [queryId], references: [id])
+  queryId         Int?
+  store           Store     @relation(fields: [storeId], references: [id])
+  storeId         Int
+  format          Format    @relation(fields: [formatId], references: [id])
+  formatId        Int
+  prices          BookPrice[]
+  cacheLogs       CacheLog[]
+  viewedBooks     ViewedBook[]
 
   @@index([storeId])
   @@index([formatId])
+  @@index([isbn])
+  @@index([normalizedTitle])
+  @@index([updatedAt])
 }
 
 model Format {
@@ -61,20 +69,31 @@ enum FeedbackType {
   STRUCTURED
 }
 
+enum SearchStatus {
+  SUCCESS
+  NO_RESULTS
+  FAILED
+}
+
 
 model SearchLog {
-  id        Int      @id @default(autoincrement())
-  query     Query    @relation(fields: [queryId], references: [id])
-  queryId   Int
-  user      User     @relation(fields: [userId], references: [id])
-  userId    BigInt
-  searchedAt DateTime @default(now())
-  viewedBooks ViewedBook[]
+  id             Int          @id @default(autoincrement())
+  query          Query        @relation(fields: [queryId], references: [id])
+  queryId        Int
+  user           User         @relation(fields: [userId], references: [id])
+  userId         BigInt
+  searchedAt     DateTime     @default(now())
+  status         SearchStatus @default(SUCCESS)
+  resultCount    Int          @default(0)
+  errorMessage   String?
+  viewedBooks    ViewedBook[]
   groupedResults Json? // Store the exact grouped results shown to user
 
   @@index([queryId])
   @@index([userId])
   @@index([userId, queryId])
+  @@index([searchedAt])
+  @@index([status, searchedAt])
 }
 
 model SentMessage {
@@ -106,6 +125,7 @@ model UnsuccessfulSearch {
   @@index([queryId])
   @@index([userId])
   @@index([userId, queryId])
+  @@index([searchedAt])
 }
 
 model User {
@@ -121,6 +141,8 @@ model User {
   sentMessages  SentMessage[]
   weeklyBroadcasts WeeklyBroadcast[]
   unsuccessfulSearches UnsuccessfulSearch[]
+
+  @@index([firstSeen])
 }
 
 model Query {

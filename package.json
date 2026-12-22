@@ -6,7 +6,8 @@
   "private": true,
   "license": "UNLICENSED",
   "scripts": {
-    "build": "nest build",
+    "build": "prisma generate && nest build",
+    "dev": "npm run build && node dist/main.js",
     "format": "prettier --write \"src/**/*.ts\" \"test/**/*.ts\"",
     "start": "nest start",
     "start:dev": "nest start --watch",
@@ -18,7 +19,8 @@
     "test:watch": "jest --watch",
     "test:cov": "jest --coverage",
     "test:debug": "node --inspect-brk -r tsconfig-paths/register -r ts-node/register node_modules/.bin/jest --runInBand",
-    "test:e2e": "jest --config ./test/jest-e2e.json"
+    "test:e2e": "jest --config ./test/jest-e2e.json",
+    "smoke-test": "ts-node -r tsconfig-paths/register src/scripts/run-smoke-test.ts"
   },
   "dependencies": {
     "@nestjs/axios": "^4.0.1",
@@ -37,9 +39,7 @@
     "dotenv": "^16.6.1",
     "fuse.js": "^7.1.0",
     "googleapis": "^167.0.0",
-    "i": "^0.3.7",
     "ioredis": "^5.7.0",
-    "npm": "^11.6.4",
     "pg": "^8.16.3",
     "reflect-metadata": "^0.2.2",
     "rxjs": "^7.8.2",

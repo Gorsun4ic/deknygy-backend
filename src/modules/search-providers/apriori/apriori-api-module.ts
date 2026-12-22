@@ -1,9 +1,9 @@
 import { Logger, Module } from '@nestjs/common';
-import { HttpModule } from '@nestjs/axios';
+import { ResilientHttpModule } from '../../common/http/resilient-http.module';
 import { AprioriApiService } from './apriori-api.service';
 
 @Module({
-  imports: [HttpModule],
+  imports: [ResilientHttpModule],
   providers: [AprioriApiService, Logger],
   exports: [AprioriApiService],
 })

@@ -10,8 +10,10 @@ import { APP_GUARD, APP_INTERCEPTOR } from '@nestjs/core/constants';
 import { ThrottlerGuard, ThrottlerModule } from '@nestjs/throttler';
 import { UserSyncInterceptor } from './common/interceptors/usersync.interceptor';
 import { TasksModule } from './modules/tasks/tasks.module';
+import { AppController } from './app.controller';
 
 @Module({
+  controllers: [AppController],
   imports: [
     ConfigModule.forRoot({ isGlobal: true }),
     AnalyticsModule,

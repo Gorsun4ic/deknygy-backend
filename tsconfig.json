@@ -15,10 +15,7 @@
     "skipLibCheck": true,
     "strictNullChecks": true,
     "forceConsistentCasingInFileNames": true,
-    "noImplicitAny": false,
-    "paths": {
-      "@prisma/client": ["src/modules/prisma/generated"]
-    }
+    "noImplicitAny": false
   },
   "include": ["src/**/*"],
   "exclude": ["node_modules", "dist", "test", "prisma", "prisma.config.ts"]

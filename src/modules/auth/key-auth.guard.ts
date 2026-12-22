@@ -17,6 +17,13 @@ export class KeyAuthGuard implements CanActivate {
   canActivate(context: ExecutionContext): boolean {
     const request = context.switchToHttp().getRequest<Request>();
 
+    if (
+      request.method === 'GET' &&
+      (request.path === '/' || request.path === '/health')
+    ) {
+      return true;
+    }
+
     const apiKey = request.headers['x-api-key'] as string;
 
     // Use the injected ConfigService to get the environment variable

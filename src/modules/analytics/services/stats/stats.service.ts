@@ -127,13 +127,19 @@ export class StatsService {
   }
 
   async getMonthlyReport(targetYear?: number, targetMonth?: number) {
-    if (!targetYear) {
-      targetYear = new Date().getFullYear();
-    }
-    if (!targetMonth) {
-      targetMonth = new Date().getMonth();
-    }
-    return await this.statsRepository.getMonthlyReport(targetYear, targetMonth);
+    const now = new Date();
+    const resolvedYear =
+      targetYear !== undefined && !Number.isNaN(targetYear)
+        ? targetYear
+        : now.getFullYear();
+    const resolvedMonth =
+      targetMonth !== undefined && !Number.isNaN(targetMonth)
+        ? targetMonth
+        : now.getMonth();
+    return await this.statsRepository.getMonthlyReport(
+      resolvedYear,
+      resolvedMonth,
+    );
   }
 
   async getTopUsersBySearches(n: number) {

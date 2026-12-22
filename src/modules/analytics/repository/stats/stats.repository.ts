@@ -1,7 +1,9 @@
 import { Injectable, NotFoundException } from '@nestjs/common';
+import { SearchStatus } from '@prisma/client';
 import { PrismaService } from '../../../prisma/prisma.service';
 import { SearchLogRepository } from '../user/search-log.repository';
 import { UserFeedbackRepository } from '../../../user/feedback/feedback.repository';
+import { type IMonthlyStats } from '../../../common/interfaces/api/stats';
 
 @Injectable()
 export class StatsRepository {
@@ -316,22 +318,29 @@ export class StatsRepository {
   }
 
   async getDailyNewUsersWhoMadeAQuery(date: Date) {
-    const users = await this.getUsersRegisteredForADay(date);
-    if (users.length === 0) {
-      return 0;
-    }
+    const startOfDay = new Date(date);
+    startOfDay.setHours(0, 0, 0, 0);
 
-    // Get distinct user IDs who made at least one search
+    const startOfNextDay = new Date(startOfDay);
+    startOfNextDay.setDate(startOfNextDay.getDate() + 1);
+
+    // Distinct users who BOTH registered on this day AND searched on this day
     const userSearchCounts = await this.prisma.searchLog.groupBy({
       by: ['userId'],
       where: {
-        userId: {
-          in: users.map((user) => user.id),
+        searchedAt: {
+          gte: startOfDay,
+          lt: startOfNextDay,
+        },
+        user: {
+          firstSeen: {
+            gte: startOfDay,
+            lt: startOfNextDay,
+          },
         },
       },
     });
 
-    // Return the count of distinct users who made searches
     return userSearchCounts.length;
   }
 
@@ -387,12 +396,34 @@ export class StatsRepository {
       },
     });
   }
+  async getNewUsersWhoMadeAQueryForTheLastHour() {
+    const { start, end } = this.getPreviousHourWindow();
+    const uniqueNewUsers = await this.prisma.searchLog.groupBy({
+      by: ['userId'],
+      where: {
+        searchedAt: {
+          gte: start,
+          lt: end,
+        },
+        user: {
+          firstSeen: {
+            gte: start,
+            lt: end,
+          },
+        },
+      },
+    });
+    return uniqueNewUsers.length;
+  }
+
   async getStatsForTheLastHour() {
     const searches = await this.getTotalSearchesForTheLastHour();
     const feedbacks = await this.getTotalFeedbacksForTheLastHour();
     const newUsers = await this.getTotalUsersRegisteredForTheLastHour();
-    const newUsersWhoMadeAQuery =
-      await this.getTotalQueriesFromUniqueUsersForTheLastHour();
+    const newUsersWhoMadeAQuery = Math.min(
+      await this.getNewUsersWhoMadeAQueryForTheLastHour(),
+      newUsers,
+    );
     const totalQueriesFromUniqueUsers =
       await this.getTotalQueriesFromUniqueUsersForTheLastHour();
     return {
@@ -404,79 +435,151 @@ export class StatsRepository {
     };
   }
 
-  async getTotalSearchesForAMonth(startOfMonth: Date, endOfMonth: Date) {
+  async getTotalSearchesForAMonth(startOfMonth: Date, startOfNextMonth: Date) {
     return this.prisma.searchLog.count({
       where: {
         searchedAt: {
           gte: startOfMonth,
-          lt: endOfMonth,
+          lt: startOfNextMonth,
         },
       },
     });
   }
-  async getTotalFeedbacksForAMonth(startOfMonth: Date, endOfMonth: Date) {
+
+  async getSearchCountsByStatusForAMonth(
+    startOfMonth: Date,
+    startOfNextMonth: Date,
+  ): Promise<{
+    total: number;
+    successful: number;
+    noResult: number;
+    failed: number;
+  }> {
+    const range = {
+      gte: startOfMonth,
+      lt: startOfNextMonth,
+    };
+
+    const [successful, noResult, failed] = await Promise.all([
+      this.prisma.searchLog.count({
+        where: { searchedAt: range, status: SearchStatus.SUCCESS },
+      }),
+      this.prisma.searchLog.count({
+        where: { searchedAt: range, status: SearchStatus.NO_RESULTS },
+      }),
+      this.prisma.searchLog.count({
+        where: { searchedAt: range, status: SearchStatus.FAILED },
+      }),
+    ]);
+
+    return {
+      total: successful + noResult + failed,
+      successful,
+      noResult,
+      failed,
+    };
+  }
+
+  async getNewUsersWhoMadeAQueryForAMonth(
+    startOfMonth: Date,
+    startOfNextMonth: Date,
+  ) {
+    const uniqueNewUsers = await this.prisma.searchLog.groupBy({
+      by: ['userId'],
+      where: {
+        searchedAt: {
+          gte: startOfMonth,
+          lt: startOfNextMonth,
+        },
+        user: {
+          firstSeen: {
+            gte: startOfMonth,
+            lt: startOfNextMonth,
+          },
+        },
+      },
+    });
+    return uniqueNewUsers.length;
+  }
+
+  async getTotalFeedbacksForAMonth(startOfMonth: Date, startOfNextMonth: Date) {
     return this.prisma.feedback.count({
       where: {
         createdAt: {
           gte: startOfMonth,
-          lt: endOfMonth,
+          lt: startOfNextMonth,
         },
       },
     });
   }
-  async getTotalUsersRegisteredForAMonth(startOfMonth: Date, endOfMonth: Date) {
+
+  async getTotalUsersRegisteredForAMonth(
+    startOfMonth: Date,
+    startOfNextMonth: Date,
+  ) {
     return this.prisma.user.count({
       where: {
         firstSeen: {
           gte: startOfMonth,
-          lt: endOfMonth,
+          lt: startOfNextMonth,
         },
       },
     });
   }
 
   /**
-   * Calculates monthly stats for a specified calendar month.
+   * Calculates monthly stats for a specified calendar month using a half-open
+   * [startOfMonth, startOfNextMonth) window.
    * @param targetYear The year (e.g., 2025).
    * @param targetMonth The month index (0 for Jan, 11 for Dec).
    */
-  async getMonthlyReport(targetYear: number, targetMonth: number) {
-    // 1. Calculate the START of the target month
-    // Setting day to 1 ensures it starts at 00:00:00.000 on the 1st.
+  async getMonthlyReport(
+    targetYear: number,
+    targetMonth: number,
+  ): Promise<IMonthlyStats> {
     const startOfMonth = new Date(targetYear, targetMonth, 1);
-
-    // 2. Calculate the END of the target month
-    // To get the last millisecond of the month, we find the 1st day of the
-    // *next* month and subtract one millisecond.
-    // The month index 'targetMonth + 1' correctly rolls over the year if targetMonth is 11 (December).
     const startOfNextMonth = new Date(targetYear, targetMonth + 1, 1);
-    const endOfMonth = new Date(startOfNextMonth.getTime() - 1);
 
-    // 3. Use the calculated start and end dates
-    const searches = await this.getTotalSearchesForAMonth(
-      startOfMonth,
-      endOfMonth,
-    );
-    const feedbacks = await this.getTotalFeedbacksForAMonth(
-      startOfMonth,
-      endOfMonth,
-    );
-    const newUsers = await this.getTotalUsersRegisteredForAMonth(
-      startOfMonth,
-      endOfMonth,
-    );
-
-    const newUsersWhoMadeAQuery =
-      await this.getTotalQueriesFromUniqueUsersForAMonth(
+    const [
+      searchCounts,
+      feedbacks,
+      newRegisteredUsers,
+      uniqueSearchingUsers,
+      rawNewUsersWhoSearched,
+    ] = await Promise.all([
+      this.getSearchCountsByStatusForAMonth(startOfMonth, startOfNextMonth),
+      this.getTotalFeedbacksForAMonth(startOfMonth, startOfNextMonth),
+      this.getTotalUsersRegisteredForAMonth(startOfMonth, startOfNextMonth),
+      this.getTotalQueriesFromUniqueUsersForAMonth(
         startOfMonth,
-        endOfMonth,
-      );
+        startOfNextMonth,
+      ),
+      this.getNewUsersWhoMadeAQueryForAMonth(startOfMonth, startOfNextMonth),
+    ]);
+
+    // Invariant: users registered in this month who searched cannot exceed registered users
+    const newUsersWhoSearched = Math.min(
+      rawNewUsersWhoSearched,
+      newRegisteredUsers,
+    );
 
     return {
-      searches,
+      year: startOfMonth.getFullYear(),
+      month: startOfMonth.getMonth(),
+      // New explicit snake_case metrics
+      total_searches: searchCounts.total,
+      successful_searches: searchCounts.successful,
+      no_result_searches: searchCounts.noResult,
+      failed_searches: searchCounts.failed,
+      new_registered_users: newRegisteredUsers,
+      new_users_who_searched: newUsersWhoSearched,
+      unique_searching_users: uniqueSearchingUsers,
+      // Backward-compatible legacy camelCase fields
+      searches: searchCounts.total,
       feedbacks,
-      newUsers,
-      newUsersWhoMadeAQuery,
+      newUsers: newRegisteredUsers,
+      newUsersWhoMadeAQuery: newUsersWhoSearched,
+      totalQueriesFromUniqueUsers: uniqueSearchingUsers,
     };
   }
 
