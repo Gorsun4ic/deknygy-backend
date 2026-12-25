@@ -16,9 +16,11 @@ export class RidnamovaApiService {
         params: { filter_name: query },
       }),
     );
-    const apiResponse = RidnamovaResponseDto.arrayToInstance(
-      response.data.products,
-    );
+    const products = response.data?.products;
+    if (!Array.isArray(products) || products.length === 0) {
+      return [];
+    }
+    const apiResponse = RidnamovaResponseDto.arrayToInstance(products);
     return formatRidnamovaResponse(apiResponse);
   }
 }

@@ -11,11 +11,13 @@ import { ThrottlerGuard, ThrottlerModule } from '@nestjs/throttler';
 import { UserSyncInterceptor } from './common/interceptors/usersync.interceptor';
 import { TasksModule } from './modules/tasks/tasks.module';
 import { AppController } from './app.controller';
+import { ProxyPoolModule } from './modules/common/http/proxy-pool.module';
 
 @Module({
   controllers: [AppController],
   imports: [
     ConfigModule.forRoot({ isGlobal: true }),
+    ProxyPoolModule,
     AnalyticsModule,
     BooksModule,
     RedisModule,

@@ -6,6 +6,10 @@ import type {
   InternalAxiosRequestConfig,
 } from 'axios';
 import { Logger } from '@nestjs/common';
+import {
+  isProxyFailoverError,
+  type ProxyPoolService,
+} from './proxy-pool.service';
 
 export interface ResilientHttpOptions {
   timeoutMs: number;
@@ -24,9 +28,13 @@ export type TransportConfigHook = (
 interface RetryableAxiosConfig extends InternalAxiosRequestConfig {
   __retryCount?: number;
   __skipRetry?: boolean;
+  __proxyAssigned?: boolean;
+  __activeProxyId?: string;
+  __proxyAttemptedIds?: string[];
 }
 
-const DEFAULT_USER_AGENT = 'axios/1.11.0';
+const DEFAULT_USER_AGENT =
+  'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36';
 
 const TRANSIENT_STATUS_CODES = new Set([
   408, 500, 502, 503, 504, 520, 522, 524,
@@ -214,6 +222,7 @@ export function createBaseAxiosConfig(
 export function attachResilientInterceptors(
   axiosInstance: AxiosInstance,
   overrideOptions?: Partial<ResilientHttpOptions>,
+  proxyPool?: ProxyPoolService,
 ): void {
   const logger = new Logger('ResilientHttp');
   const options: ResilientHttpOptions = {
@@ -222,9 +231,13 @@ export function attachResilientInterceptors(
   };
 
   const realisticHeaders = getRealisticHeaders(options.userAgent);
-  const proxy = parseProxyConfig(options.proxyUrl);
+  const legacyProxy = proxyPool
+    ? undefined
+    : parseProxyConfig(options.proxyUrl);
 
-  axiosInstance.interceptors.request.use((config) => {
+  axiosInstance.interceptors.request.use((rawConfig) => {
+    const config = rawConfig as RetryableAxiosConfig;
+
     if (!config.timeout) {
       config.timeout = options.timeoutMs;
     }
@@ -235,8 +248,21 @@ export function attachResilientInterceptors(
       }
     }
 
-    if (proxy && config.proxy === undefined) {
-      config.proxy = proxy;
+    if (proxyPool && !config.__proxyAssigned) {
+      config.__proxyAttemptedIds = config.__proxyAttemptedIds ?? [];
+      if (proxyPool.shouldUseProxyFirst(config.url)) {
+        const entry = proxyPool.acquireProxy(config.url);
+        if (entry) {
+          config.httpsAgent = entry.agent;
+          config.httpAgent = entry.agent;
+          config.proxy = false;
+          config.__activeProxyId = entry.id;
+          config.__proxyAttemptedIds.push(entry.id);
+          config.__proxyAssigned = true;
+        }
+      }
+    } else if (legacyProxy && config.proxy === undefined) {
+      config.proxy = legacyProxy;
     }
 
     if (customTransportHook) {
@@ -248,13 +274,69 @@ export function attachResilientInterceptors(
   });
 
   axiosInstance.interceptors.response.use(
-    (response) => response,
+    (response) => {
+      const config = response.config as RetryableAxiosConfig | undefined;
+      if (proxyPool && config?.__activeProxyId) {
+        proxyPool.markSuccess(config.__activeProxyId, config.url);
+      }
+      return response;
+    },
     async (error: AxiosError) => {
       const config = error.config as RetryableAxiosConfig | undefined;
       if (!config || config.__skipRetry) {
         return Promise.reject(error);
       }
 
+      // 1. Proxy pool failover (runs BEFORE circuit breaker / transient retry)
+      if (proxyPool?.hasProxies()) {
+        const usedProxy = Boolean(config.__activeProxyId);
+        const status = extractHttpStatus(error);
+
+        if (usedProxy && isProxyFailoverError(error, true)) {
+          proxyPool.markFailure(config.__activeProxyId!, config.url, status);
+          const attempted = new Set(config.__proxyAttemptedIds ?? []);
+          const nextProxy = proxyPool.acquireProxy(config.url, attempted);
+
+          if (nextProxy) {
+            logger.warn(
+              `[ProxyPool] Failing over ${redactUrlCredentials(config.url ?? 'unknown')} ` +
+                `from ${config.__activeProxyId} -> ${nextProxy.id} (${nextProxy.redactedUrl}) ` +
+                `after status=${status ?? error.code ?? 'network_error'}`,
+            );
+            config.httpsAgent = nextProxy.agent;
+            config.httpAgent = nextProxy.agent;
+            config.proxy = false;
+            config.__activeProxyId = nextProxy.id;
+            config.__proxyAttemptedIds = [...attempted, nextProxy.id];
+            config.__proxyAssigned = true;
+            return axiosInstance.request(config);
+          }
+        } else if (
+          !usedProxy &&
+          proxyPool.isAutoFailoverEnabled() &&
+          isProxyFailoverError(error, false)
+        ) {
+          const attempted = new Set(config.__proxyAttemptedIds ?? []);
+          const nextProxy = proxyPool.acquireProxy(config.url, attempted);
+
+          if (nextProxy) {
+            logger.warn(
+              `[ProxyPool] Direct request returned ${status ?? error.code} for ` +
+                `${redactUrlCredentials(config.url ?? 'unknown')}; failing over to ` +
+                `${nextProxy.id} (${nextProxy.redactedUrl})`,
+            );
+            config.httpsAgent = nextProxy.agent;
+            config.httpAgent = nextProxy.agent;
+            config.proxy = false;
+            config.__activeProxyId = nextProxy.id;
+            config.__proxyAttemptedIds = [...attempted, nextProxy.id];
+            config.__proxyAssigned = true;
+            return axiosInstance.request(config);
+          }
+        }
+      }
+
+      // 2. Transient HTTP retry with exponential backoff (never retries 403/429)
       const retryCount = config.__retryCount ?? 0;
       if (retryCount >= options.maxRetries || !isTransientHttpError(error)) {
         return Promise.reject(error);

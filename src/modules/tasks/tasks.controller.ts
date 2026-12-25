@@ -1,12 +1,14 @@
 import { Controller, Get, Optional, Post, Query } from '@nestjs/common';
 import { TasksService } from './tasks.service';
 import { StoreCircuitBreakerService } from '../books/resilience/circuit-breaker.service';
+import { ProxyPoolService } from '../common/http/proxy-pool.service';
 
 @Controller('tasks')
 export class TasksController {
   constructor(
     private readonly tasksService: TasksService,
     @Optional() private readonly circuitBreaker?: StoreCircuitBreakerService,
+    @Optional() private readonly proxyPool?: ProxyPoolService,
   ) {}
 
   @Post('send-daily-report')
@@ -40,6 +42,7 @@ export class TasksController {
     return {
       report: this.tasksService.getLatestStoreHealthReport(),
       circuitBreakers: this.circuitBreaker?.getAllStatuses() ?? [],
+      proxyPool: this.proxyPool?.getPoolStatus() ?? null,
     };
   }
 }

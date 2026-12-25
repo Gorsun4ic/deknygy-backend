@@ -6,7 +6,7 @@ import { clearIsbn } from '../../../common/utils/clearIsbn';
 
 export function formatVivatResponse(
   books: VivatBookDto[],
-  details: VivatDetailedBookDto[],
+  details: Array<VivatDetailedBookDto | undefined>,
 ): IBookInfo[] {
   return books.map((book, index) => {
     const detail = details[index];
@@ -32,10 +32,12 @@ export function formatVivatResponse(
     // Determine format based on book type
     const format = detail?.bookType?.currentItem?.bookType === 'ebook' ? 2 : 1;
 
+    const rawPrice = detail?.price?.priceRebate;
+
     return {
       title: book.name,
       author: author,
-      price: detail ? +formatPrice(detail.price.priceRebate.toString()) : 0,
+      price: rawPrice != null ? +formatPrice(rawPrice.toString()) : 0,
       link: book.url,
       store: STORE_NAME,
       available: book.is_presence,

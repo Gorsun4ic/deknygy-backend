@@ -7,12 +7,14 @@ export function formatKnygolandResponse(
   response: KnygolandBookDto[],
 ): IBookInfo[] {
   const books = response.filter(
-    (book) => book.price !== '' || book.oldPrice !== '',
+    (book) =>
+      (book.price !== '' && book.price != null) ||
+      (book.oldPrice !== '' && book.oldPrice != null),
   );
   return books.map((book) => ({
     title: book.title,
     link: book.link,
-    price: book.price ? formatPrice(book.price.toString()) : 0,
+    price: book.price != null ? formatPrice(String(book.price)) : 0,
     store: STORE_NAME,
     isbn: null,
     publisher: book.publisher,
