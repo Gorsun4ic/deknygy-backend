@@ -1,9 +1,9 @@
 import { Module } from '@nestjs/common';
-import { HttpModule } from '@nestjs/axios';
+import { ResilientHttpModule } from '../../common/http/resilient-http.module';
 import { VivatApiService } from './vivat-api.service';
 
 @Module({
-  imports: [HttpModule],
+  imports: [ResilientHttpModule],
   providers: [VivatApiService],
   exports: [VivatApiService],
 })

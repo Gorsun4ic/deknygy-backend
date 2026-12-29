@@ -1,9 +1,9 @@
 import { Module } from '@nestjs/common';
 import { BookYeApiService } from './book-ye.api.service';
-import { HttpModule } from '@nestjs/axios';
+import { ResilientHttpModule } from '../../common/http/resilient-http.module';
 
 @Module({
-  imports: [HttpModule],
+  imports: [ResilientHttpModule],
   providers: [BookYeApiService],
   exports: [BookYeApiService],
 })

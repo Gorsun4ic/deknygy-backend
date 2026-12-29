@@ -2,7 +2,18 @@ import { Injectable, NotFoundException, Logger } from '@nestjs/common';
 import { PrismaService } from '../../../prisma/prisma.service';
 import { getPaginationLimits } from '../../../common/utils/getPaginationLimits';
 import { getPaginationObject } from '../../../common/utils/getPaginationObject';
-import { Prisma } from '@prisma/client';
+import { Prisma, SearchStatus } from '@prisma/client';
+
+export interface LogSearchOptions {
+  status?: SearchStatus;
+  resultCount?: number;
+  errorMessage?: string;
+}
+
+export interface LogUnsuccessfulSearchOptions {
+  failed?: boolean;
+  errorMessage?: string;
+}
 
 @Injectable()
 export class SearchLogRepository {
@@ -16,6 +27,7 @@ export class SearchLogRepository {
     query: string,
     books: Array<{ link: string; similarity?: number }> = [],
     groupedResults?: any, // The grouped book results shown to user
+    options?: LogSearchOptions,
   ) {
     const [user, existingQuery] = await Promise.all([
       this.prisma.user.findUnique({ where: { telegramId } }),
@@ -49,12 +61,28 @@ export class SearchLogRepository {
       existingBooks.map((book) => [book.link, book.id]),
     );
 
+    const inferredResultCount =
+      options?.resultCount ??
+      (Array.isArray(groupedResults) ? groupedResults.length : books.length);
+    const status =
+      options?.status ??
+      (inferredResultCount > 0
+        ? SearchStatus.SUCCESS
+        : SearchStatus.NO_RESULTS);
+
     // Create search log
     const searchLog = await this.prisma.searchLog.create({
       data: {
         user: { connect: { id: user.id } },
         query: { connect: { id: existingQuery.id } },
-        groupedResults: groupedResults || Prisma.JsonNull,
+        status,
+        resultCount: inferredResultCount,
+        errorMessage: options?.errorMessage
+          ? options.errorMessage.slice(0, 500)
+          : null,
+        groupedResults:
+          (groupedResults as Prisma.InputJsonValue | undefined) ??
+          Prisma.JsonNull,
         viewedBooks: {
           create: books.map((book) => {
             const bookId = bookLinkToIdMap.get(book.link);
@@ -183,7 +211,11 @@ export class SearchLogRepository {
     return this.prisma.searchLog.count({ where: { userId: user.id } });
   }
 
-  async logUnsuccessfulSearch(telegramId: bigint, query: string) {
+  async logUnsuccessfulSearch(
+    telegramId: bigint,
+    query: string,
+    options?: LogUnsuccessfulSearchOptions,
+  ) {
     const [user, existingQuery] = await Promise.all([
       this.prisma.user.findUnique({ where: { telegramId } }),
       this.prisma.query.findUnique({ where: { query } }),
@@ -196,12 +228,32 @@ export class SearchLogRepository {
     if (!existingQuery)
       throw new NotFoundException(`Query "${query}" not found`);
 
-    return this.prisma.unsuccessfulSearch.create({
-      data: {
-        user: { connect: { id: user.id } },
-        query: { connect: { id: existingQuery.id } },
-      },
-    });
+    const status = options?.failed
+      ? SearchStatus.FAILED
+      : SearchStatus.NO_RESULTS;
+
+    const [unsuccessful] = await Promise.all([
+      this.prisma.unsuccessfulSearch.create({
+        data: {
+          user: { connect: { id: user.id } },
+          query: { connect: { id: existingQuery.id } },
+        },
+      }),
+      this.prisma.searchLog.create({
+        data: {
+          user: { connect: { id: user.id } },
+          query: { connect: { id: existingQuery.id } },
+          status,
+          resultCount: 0,
+          errorMessage: options?.errorMessage
+            ? options.errorMessage.slice(0, 500)
+            : null,
+          groupedResults: Prisma.JsonNull,
+        },
+      }),
+    ]);
+
+    return unsuccessful;
   }
 
   async getUnsuccessfulSearchCount(telegramId: bigint) {
@@ -227,18 +279,18 @@ export class SearchLogRepository {
         orderBy: { searchedAt: 'desc' },
       });
 
-    // If there's no unsuccessful search, return total search count
-    // (all searches happened "since" the last unsuccessful search)
+    // If there's no unsuccessful search, return total successful search count
     if (!lastUnsuccessfulSearch) {
       return this.prisma.searchLog.count({
-        where: { userId: user.id },
+        where: { userId: user.id, status: SearchStatus.SUCCESS },
       });
     }
 
-    // Count searches that happened AFTER the last unsuccessful search
+    // Count successful searches that happened AFTER the last unsuccessful search
     const searchesSinceLastUnsuccessful = await this.prisma.searchLog.count({
       where: {
         userId: user.id,
+        status: SearchStatus.SUCCESS,
         searchedAt: {
           gt: lastUnsuccessfulSearch.searchedAt,
         },

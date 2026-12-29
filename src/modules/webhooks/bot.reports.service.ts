@@ -21,7 +21,11 @@ export class BotReportsService {
       this.configService.get<string>('BOT_WEBHOOK_BASE_URL') || '';
 
     // Assuming your constants are now environment variables or loaded by ConfigModule:
-    this.adminId = this.configService.get<string>('ADMIN_ID') || '';
+    const rawAdminId =
+      this.configService.get<string>('ADMIN_ID') ||
+      this.configService.get<string>('ADMIN_IDS') ||
+      '';
+    this.adminId = rawAdminId.split(/[\s,;]+/)[0]?.trim() || '';
     this.botDailyReportUrl =
       botBaseUrl +
         this.configService.get<string>('BOT_WEBHOOK_DAILY_REPORT_URL') || '';

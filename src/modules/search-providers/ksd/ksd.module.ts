@@ -1,9 +1,9 @@
 import { Module } from '@nestjs/common';
 import { KSDService } from './ksd.service';
-import { HttpModule } from '@nestjs/axios';
+import { ResilientHttpModule } from '../../common/http/resilient-http.module';
 
 @Module({
-  imports: [HttpModule],
+  imports: [ResilientHttpModule],
   providers: [KSDService],
   exports: [KSDService],
 })

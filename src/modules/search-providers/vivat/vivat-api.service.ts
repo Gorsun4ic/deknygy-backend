@@ -1,7 +1,13 @@
 import { HttpException, HttpStatus, Injectable, Logger } from '@nestjs/common';
 import { HttpService } from '@nestjs/axios';
-import { API_URL, API_PARAMS } from './constants/api.params';
-import { firstValueFrom, forkJoin, lastValueFrom } from 'rxjs';
+import {
+  API_KEY,
+  API_LIMIT,
+  API_PARAMS,
+  API_URL,
+  BASE_URL,
+} from './constants/api.params';
+import { firstValueFrom } from 'rxjs';
 import {
   VivatBookDto,
   VivatDetailedBookDto,
@@ -11,6 +17,19 @@ import {
 import { IBookInfo } from '../../common/interfaces/api/book.info';
 import { formatVivatResponse } from './lib/formatApiResponse';
 import { AxiosError } from 'axios';
+import {
+  buildStoreSearchUrl,
+  extractUrlSlug,
+} from '../../common/http/store-url.helper';
+import {
+  getNextJsBuildId,
+  invalidateNextJsBuildId,
+} from '../../common/http/nextjs-build-id.helper';
+
+type DetailFetchOutcome =
+  | { status: 'ok'; detail: VivatDetailedBookDto }
+  | { status: 'not_found' }
+  | { status: 'error' };
 
 @Injectable()
 export class VivatApiService {
@@ -18,92 +37,154 @@ export class VivatApiService {
 
   constructor(private readonly httpService: HttpService) {}
 
-  async search(query: string): Promise<IBookInfo[] | []> {
+  private async fetchBookDetail(
+    buildId: string,
+    code: string,
+    headers: Record<string, string>,
+  ): Promise<DetailFetchOutcome> {
+    const encodedCode = encodeURIComponent(code);
+    const detailUrl = `${BASE_URL}/_next/data/${buildId}/uk/product/${encodedCode}.json?code=${encodedCode}`;
+
+    try {
+      const response = await firstValueFrom(
+        this.httpService.get(detailUrl, { headers }),
+      );
+      const detailedResponse = VivatDetailedResponseDto.fromPlain(
+        response.data,
+      );
+      const product = detailedResponse?.pageProps?.product;
+      if (!product) {
+        return { status: 'error' };
+      }
+      return {
+        status: 'ok',
+        detail: VivatDetailedBookDto.fromPlain(product),
+      };
+    } catch (error: unknown) {
+      const status =
+        error instanceof AxiosError ? error.response?.status : undefined;
+      if (status === 404) {
+        return { status: 'not_found' };
+      }
+      const message =
+        error instanceof Error
+          ? error.message
+          : String(status ?? 'unknown error');
+      this.logger.warn(
+        `Failed to fetch Vivat product detail for "${code}": ${message}`,
+      );
+      return { status: 'error' };
+    }
+  }
+
+  async search(query: string): Promise<IBookInfo[]> {
     try {
       const headers = {
-        'User-Agent': 'Mozilla/5.0 (compatible; BookSearch/1.0)',
         Accept: 'application/json',
       };
 
+      const searchUrl = buildStoreSearchUrl(
+        API_URL,
+        {
+          ...API_PARAMS,
+          key: process.env.VIVAT_API_KEY || API_KEY,
+        },
+        { query },
+      );
+
       const response = await firstValueFrom(
-        this.httpService.get(API_URL, {
-          headers,
-          params: {
-            ...API_PARAMS,
-            query: query,
-          },
-        }),
+        this.httpService.get(searchUrl, { headers }),
       );
 
       const apiResponse = VivatResponseDto.fromPlainArray([response.data]);
-      const books = apiResponse[0]?.results || [];
+      const books = apiResponse[0]?.results;
 
-      this.logger.log(`Parsed books count: ${books.item_groups?.length || 0}`);
-
-      if (!books.item_groups || books.item_groups.length === 0) {
-        this.logger.log('No books found, returning empty array');
+      if (!books?.item_groups || books.item_groups.length === 0) {
         return [];
       }
 
-      // Extract book codes from URLs for detailed API calls
-      const allBooks = books.item_groups.flatMap((group) => group.items);
-      this.logger.log(`Total books found: ${allBooks.length}`);
+      const allBooks = books.item_groups.flatMap((group) =>
+        Array.isArray(group?.items) ? group.items : [],
+      );
 
-      const bookCodes = allBooks
-        .filter((book) => {
-          const isValid = book.url && book.url.includes('/product/');
-          if (!isValid) {
-            this.logger.log(`Skipping book with invalid URL: ${book.url}`);
-          }
-          return isValid;
-        })
-        .map((book) => {
-          const urlParts = book.url
-            .split('/')
-            .filter((part) => part.length > 0);
-          const code = urlParts[urlParts.length - 1];
-          this.logger.log(`Extracted code: ${code} from URL: ${book.url}`);
-          return code;
-        })
-        .filter((code) => code.length > 0);
+      const bookEntries: Array<{ book: VivatBookDto; code: string }> = [];
+      const seenCodes = new Set<string>();
 
-      this.logger.log(`Valid book codes found: ${bookCodes.length}`);
+      for (const book of allBooks) {
+        const code = extractUrlSlug(book?.url, '/product/');
+        if (!code || seenCodes.has(code)) {
+          continue;
+        }
+        seenCodes.add(code);
+        bookEntries.push({ book, code });
+        if (bookEntries.length >= API_LIMIT) {
+          break;
+        }
+      }
 
-      if (bookCodes.length === 0) {
-        this.logger.log('No valid book codes found, returning empty array');
+      if (bookEntries.length === 0) {
         return [];
       }
 
-      const bookDetailsRequests = bookCodes.map((code) => {
-        const detailUrl = `https://vivat.com.ua/_next/data/U8HP3rF18sAGVJt4R1RUs/uk/product/${code}.json?code=${code}`;
-        this.logger.log(`Requesting details for: ${detailUrl}`);
-        return this.httpService.get(detailUrl, { headers });
+      const probePath = `/product/${encodeURIComponent(bookEntries[0].code)}/`;
+      const buildId = await getNextJsBuildId(this.httpService, BASE_URL, {
+        probePath,
       });
 
-      const detailsResponses = await lastValueFrom(
-        forkJoin(bookDetailsRequests),
-      );
-
-      this.logger.log(`Received ${detailsResponses.length} detail responses`);
-
-      const result = formatVivatResponse(
-        VivatBookDto.fromPlainArray(
-          books.item_groups.flatMap((group) => group.items),
+      const outcomes = await Promise.all(
+        bookEntries.map((entry) =>
+          this.fetchBookDetail(buildId, entry.code, headers),
         ),
-        detailsResponses.map((response) => {
-          const detailedResponse = VivatDetailedResponseDto.fromPlain(
-            response.data,
-          );
-          return VivatDetailedBookDto.fromPlain(
-            detailedResponse.pageProps.product,
-          );
-        }),
       );
 
-      this.logger.log(`Formatted result count: ${result.length}`);
-      return result;
-    } catch (error) {
-      this.logger.error('Vivat API Error:', error?.statusMessage);
+      const notFoundIndices = outcomes
+        .map((outcome, index) => (outcome.status === 'not_found' ? index : -1))
+        .filter((index) => index >= 0);
+
+      if (notFoundIndices.length > 0) {
+        invalidateNextJsBuildId(BASE_URL);
+        try {
+          const refreshedBuildId = await getNextJsBuildId(
+            this.httpService,
+            BASE_URL,
+            { forceRefresh: true, probePath },
+          );
+          if (refreshedBuildId !== buildId) {
+            const retried = await Promise.all(
+              notFoundIndices.map((index) =>
+                this.fetchBookDetail(
+                  refreshedBuildId,
+                  bookEntries[index].code,
+                  headers,
+                ),
+              ),
+            );
+            notFoundIndices.forEach((origIndex, retryIdx) => {
+              outcomes[origIndex] = retried[retryIdx];
+            });
+          }
+        } catch (refreshError: unknown) {
+          const message =
+            refreshError instanceof Error
+              ? refreshError.message
+              : 'unknown error';
+          this.logger.warn(
+            `Failed to refresh Vivat Next.js buildId: ${message}`,
+          );
+        }
+      }
+
+      const alignedBooks = VivatBookDto.fromPlainArray(
+        bookEntries.map((entry) => entry.book),
+      );
+      const alignedDetails = outcomes.map((outcome) =>
+        outcome.status === 'ok' ? outcome.detail : undefined,
+      );
+
+      return formatVivatResponse(alignedBooks, alignedDetails);
+    } catch (error: unknown) {
+      const message = error instanceof Error ? error.message : String(error);
+      this.logger.error('Vivat API Error:', message);
 
       if (error instanceof AxiosError) {
         throw new HttpException(

@@ -1,0 +1,25 @@
+import { Module } from '@nestjs/common';
+import { ConfigModule } from '@nestjs/config';
+import { ResilientHttpModule } from '../common/http/resilient-http.module';
+import { HealthCheckModule } from '../health-check/health-check.module';
+import { PrismaModule } from '../prisma/prisma.module';
+import { AdminController } from './admin.controller';
+import { AdminExceptionFilter } from './filters/admin-exception.filter';
+import { AdminAuthGuard } from './guards/admin-auth.guard';
+import { AdminAnalyticsService } from './services/admin-analytics.service';
+import { AdminBroadcastService } from './services/admin-broadcast.service';
+import { AdminFeedbackService } from './services/admin-feedback.service';
+
+@Module({
+  imports: [ConfigModule, PrismaModule, HealthCheckModule, ResilientHttpModule],
+  controllers: [AdminController],
+  providers: [
+    AdminAuthGuard,
+    AdminExceptionFilter,
+    AdminAnalyticsService,
+    AdminFeedbackService,
+    AdminBroadcastService,
+  ],
+  exports: [AdminAnalyticsService, AdminFeedbackService, AdminBroadcastService],
+})
+export class AdminModule {}

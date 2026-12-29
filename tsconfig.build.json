@@ -5,7 +5,8 @@
     "rootDir": "./src",
     "declaration": false,
     "emitDeclarationOnly": false,
-    "noEmit": false
+    "noEmit": false,
+    "incremental": false
   },
   "exclude": [
     "node_modules",

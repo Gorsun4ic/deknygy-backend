@@ -1,8 +1,9 @@
-import { Injectable } from '@nestjs/common';
+import { Injectable, Logger } from '@nestjs/common';
 import { PrismaService } from '../prisma/prisma.service';
 import { IBookInfo } from '../common/interfaces/api/book.info';
-import { Logger } from '@nestjs/common';
 import { Book } from '@prisma/client';
+import { normalizeString } from './utils/normalizeString';
+import { removeSymbolsExceptNumbers } from './utils/getNumbersFromString';
 
 @Injectable()
 export class BooksRepository {
@@ -29,33 +30,54 @@ export class BooksRepository {
 
   async saveBooks(unifiedBooks: IBookInfo[], queryId: number) {
     const savedBooks: Book[] = [];
+    const formatNames: Record<number, string> = {
+      1: 'Physical',
+      2: 'E-book',
+      3: 'Audio',
+    };
 
     for (const book of unifiedBooks) {
+      if (book.isCachedPrice) {
+        continue;
+      }
+
       try {
         const storeTitle = book.store;
-        // Get or create store
         const store = await this.prisma.store.upsert({
           where: { title: storeTitle },
           update: {},
           create: { title: storeTitle },
         });
 
-        // Map format number to format name
-        const formatNames = { 1: 'Physical', 2: 'E-book', 3: 'Audio' };
         const formatName = formatNames[book.format] || 'Physical';
 
-        // Get or create format
         const format = await this.prisma.format.upsert({
           where: { title: formatName },
           update: {},
           create: { title: formatName },
         });
 
+        const normalizedTitle = normalizeString(book.title);
+        const cleanIsbn = book.isbn
+          ? removeSymbolsExceptNumbers(book.isbn) || null
+          : null;
+
         const dbBook = await this.prisma.book.upsert({
           where: { link: book.link },
-          update: { available: book.available },
+          update: {
+            title: book.title,
+            normalizedTitle,
+            ...(book.author ? { author: book.author } : {}),
+            ...(cleanIsbn ? { isbn: cleanIsbn } : {}),
+            ...(book.publisher ? { publisher: book.publisher } : {}),
+            available: book.available ?? false,
+          },
           create: {
             title: book.title,
+            normalizedTitle,
+            author: book.author ?? null,
+            isbn: cleanIsbn,
+            publisher: book.publisher ?? null,
             link: book.link,
             store: {
               connect: {
@@ -67,7 +89,7 @@ export class BooksRepository {
                 id: format.id,
               },
             },
-            available: book.available,
+            available: book.available ?? false,
             query: {
               connect: {
                 id: queryId,
@@ -76,7 +98,6 @@ export class BooksRepository {
           },
         });
 
-        // Only create BookPrice if price is valid (not null, not NaN, and >= 0)
         if (
           book.price != null &&
           !isNaN(book.price) &&

@@ -2,6 +2,8 @@ export const API_URL =
   process.env.KNYGOLAND_API_URL ||
   'https://api.multisearch.io/?id=12313&uid=5e3b989d-6922-47a6-a50e-b5b893f89512';
 
+export const API_KEY = process.env.KNYGOLAND_API_KEY || '';
+
 export const STORE_NAME = process.env.KNYGOLAND_STORE_NAME || 'Книголенд';
 
 export const BASE_URL =

@@ -9,11 +9,18 @@ export function formatStaryLevResponse(
 ): IBookInfo[] {
   return books.map((book) => {
     const format = book.type === 'book' ? 1 : 2;
+    const author = Array.isArray(book.author)
+      ? book.author
+          .map((item) => item?.name)
+          .filter(Boolean)
+          .join(', ') || null
+      : null;
+
     return {
       title: book.name,
-      author: book.author.map((author) => author.name).join(', '),
-      price: formatPrice(book.price.toString()),
-      available: book.qty > 0,
+      author,
+      price: book.price != null ? formatPrice(book.price.toString()) : 0,
+      available: (book.qty ?? 0) > 0,
       link: `${BASE_URL}/${book.slug}`,
       store: STORE_NAME,
       isbn: book.isbn ? clearIsbn(book.isbn) : null,

@@ -1,5 +1,9 @@
 import { Injectable } from '@nestjs/common';
-import { SearchLogRepository } from '../../repository/user/search-log.repository';
+import {
+  SearchLogRepository,
+  type LogSearchOptions,
+  type LogUnsuccessfulSearchOptions,
+} from '../../repository/user/search-log.repository';
 import { upFirstLetter } from '../../../common/utils/upFirstLetter';
 import { resolveAndGroupBooks } from '../../../books/lib/merge/resolveAndGroupBooks';
 import { Prisma } from '@prisma/client';
@@ -35,12 +39,14 @@ export class SearchLogService {
     query: string,
     books: Array<{ link: string; similarity?: number }> = [],
     groupedResults?: any,
+    options?: LogSearchOptions,
   ) {
     return await this.searchLogRepository.logSearch(
       telegramId,
       query,
       books,
       groupedResults,
+      options,
     );
   }
 
@@ -66,10 +72,15 @@ export class SearchLogService {
     };
   }
 
-  async logUnsuccessfulSearch(telegramId: bigint, query: string) {
+  async logUnsuccessfulSearch(
+    telegramId: bigint,
+    query: string,
+    options?: LogUnsuccessfulSearchOptions,
+  ) {
     return await this.searchLogRepository.logUnsuccessfulSearch(
       telegramId,
       query,
+      options,
     );
   }
 

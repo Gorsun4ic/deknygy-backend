@@ -16,6 +16,7 @@ import {
 } from '../search-providers';
 import { formatQuery } from '../common/utils/formatQuery';
 import { CACHE_TTL } from './constants/cacheTTL';
+import { API_TIMEOUT } from './constants/api-timeout';
 import { type IBookInfo } from '../common/interfaces/api/book.info';
 import { RedisService } from '../redis/redis.service';
 import { BooksRepository } from './books.repository';
@@ -24,13 +25,19 @@ import { resolveAndGroupBooks } from './lib/merge/resolveAndGroupBooks';
 import { fuzzyMatching } from './lib/fuzzy-filtering/fuzzyMatching';
 import { getTitleWithoutAuthor } from './lib/getTitleWithoutAuthor';
 import { type ApiCall } from './interfaces/services.type';
-import { callMultipleAPIs } from './lib/callMultipleAPIs';
+import {
+  callMultipleAPIs,
+  callMultipleAPIsWithMeta,
+} from './lib/callMultipleAPIs';
 import { uniqifyBooks } from './lib/unuiqifyBooks';
 import { CacheLogService } from '../analytics/services/user/cache-log.service';
 import { type IBookGroupResult } from './interfaces/book.group';
 import { removeSymbolsExceptNumbers } from './utils/getNumbersFromString';
 import stringSimilarity from 'string-similarity-js';
 import { YAKABOO_AUTHOR_SIMILARITY_THRESHOLD } from './constants/fuzzy-thresholds';
+import { StoreCircuitBreakerService } from './resilience/circuit-breaker.service';
+import { CatalogCacheService } from './catalog/catalog-cache.service';
+
 @Injectable()
 export class BooksService {
   constructor(
@@ -52,16 +59,14 @@ export class BooksService {
     private readonly booksRepository: BooksRepository,
     private readonly searchLogService: SearchLogService,
     private readonly cacheLogService: CacheLogService,
+    private readonly circuitBreaker: StoreCircuitBreakerService,
+    private readonly catalogCache: CatalogCacheService,
   ) {}
 
-  /**
-   * Extracts all book links from the grouped search results
-   */
   private extractBookLinks(groupedResults: IBookGroupResult[]): string[] {
     const links: string[] = [];
     for (const group of groupedResults) {
       for (const groupData of Object.values(group)) {
-        // Iterate through all format types (1, 2, 3)
         for (const formatType of [1, 2, 3] as const) {
           const books = groupData.books[formatType] || [];
           for (const book of books) {
@@ -72,11 +77,10 @@ export class BooksService {
         }
       }
     }
-    return [...new Set(links)]; // Remove duplicates
+    return [...new Set(links)];
   }
 
-  // Search all APIs with error handling
-  private get apiCalls(): ApiCall[] {
+  getApiCalls(): ApiCall[] {
     return [
       { name: 'Yakaboo', service: this.yakabooApiService },
       { name: 'Nashformat', service: this.nashformatApiService },
@@ -94,51 +98,140 @@ export class BooksService {
     ];
   }
 
+  private get apiCalls(): ApiCall[] {
+    return this.getApiCalls();
+  }
+
+  private async safeYakabooLookup(
+    label: string,
+    fn: () => Promise<IBookInfo[]>,
+    timeoutMs: number = API_TIMEOUT,
+  ): Promise<{ books: IBookInfo[]; failed: boolean }> {
+    if (!this.circuitBreaker.canRequest('Yakaboo')) {
+      this.logger.warn(
+        `Skipping Yakaboo ${label} lookup — circuit breaker is OPEN`,
+      );
+      return { books: [], failed: true };
+    }
+
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const timeoutPromise = new Promise<never>((_, reject) => {
+      timer = setTimeout(
+        () =>
+          reject(new Error(`Yakaboo ${label} timed out after ${timeoutMs}ms`)),
+        timeoutMs,
+      );
+    });
+
+    try {
+      const result = await Promise.race([fn(), timeoutPromise]);
+      const books = Array.isArray(result) ? result : [];
+      this.circuitBreaker.recordSuccess('Yakaboo');
+      return { books, failed: false };
+    } catch (error) {
+      this.circuitBreaker.recordFailure('Yakaboo', error);
+      this.logger.warn(
+        `Yakaboo ${label} lookup failed (non-fatal, degrading gracefully): ${error instanceof Error ? error.message : String(error)}`,
+      );
+      return { books: [], failed: true };
+    } finally {
+      if (timer) {
+        clearTimeout(timer);
+      }
+    }
+  }
+
+  private mergeWithCachedFallback(
+    liveResultsByStore: IBookInfo[][],
+    cachedFallbackBooks: IBookInfo[],
+  ): IBookInfo[][] {
+    if (cachedFallbackBooks.length === 0) {
+      return liveResultsByStore;
+    }
+
+    const liveLinks = new Set(
+      liveResultsByStore
+        .flat()
+        .map((book) => book.link)
+        .filter(Boolean),
+    );
+
+    const uniqueFallback = cachedFallbackBooks.filter(
+      (book) => book.link && !liveLinks.has(book.link),
+    );
+
+    if (uniqueFallback.length === 0) {
+      return liveResultsByStore;
+    }
+
+    return [...liveResultsByStore, uniqueFallback];
+  }
+
   private async saveBooks(
     books: IBookInfo[],
     queryId: number,
     cacheKey: string,
+    query?: string,
+    isbn?: string,
   ) {
-    const savedBooks = await this.booksRepository.saveBooks(books, queryId);
+    const liveBooks = books.filter((b) => !b.isCachedPrice);
+    if (liveBooks.length > 0) {
+      await this.booksRepository.saveBooks(liveBooks, queryId);
+      await this.catalogCache.indexBooks(liveBooks, query, isbn);
+    }
 
     const cacheValue = resolveAndGroupBooks(books);
-    await this.redisService.set(
-      cacheKey,
-      JSON.stringify(cacheValue),
-      CACHE_TTL,
-    );
+    if (cacheValue.length > 0) {
+      try {
+        await this.redisService.set(
+          cacheKey,
+          JSON.stringify(cacheValue),
+          CACHE_TTL,
+        );
+      } catch (error) {
+        this.logger.warn(
+          `Failed to cache search result in Redis: ${error instanceof Error ? error.message : String(error)}`,
+        );
+      }
+    }
   }
 
   private async getAuthorsBooks(authorBooks: IBookInfo[], query: string) {
     const authorsArray = authorBooks
       .map((book) => book.author)
-      .filter((author) => typeof author === 'string');
+      .filter((author): author is string => typeof author === 'string');
 
     const { title } = getTitleWithoutAuthor(query, authorsArray);
-    // If query was only an author, we loop through all his books and search for each of them
     if (title.length === 0) {
       const bookTitles = authorBooks
         .map((book) => book.title)
-        .filter((title) => title.length > 0);
+        .filter((bookTitle) => bookTitle.length > 0);
 
-      // Search for each book title and collect all results
       const allBooksArrays = await Promise.all(
         bookTitles.map(async (bookTitle) => {
-          const result = await callMultipleAPIs(bookTitle, this.apiCalls);
-          const fuzzyBooks = fuzzyMatching(bookTitle, result as IBookInfo[]);
-          return fuzzyBooks;
+          const result = await callMultipleAPIs(
+            bookTitle,
+            this.apiCalls,
+            API_TIMEOUT,
+            this.circuitBreaker,
+          );
+          return fuzzyMatching(bookTitle, result as unknown as IBookInfo[]);
         }),
       );
 
-      // Flatten and deduplicate all books by link
       const allBooks = allBooksArrays.flat();
       return uniqifyBooks(allBooks);
     } else {
-      const result = await callMultipleAPIs(title, this.apiCalls);
+      const result = await callMultipleAPIs(
+        title,
+        this.apiCalls,
+        API_TIMEOUT,
+        this.circuitBreaker,
+      );
       const author = query.replace(title, '').trim();
       const fuzzyBooks = fuzzyMatching(
         title,
-        result as IBookInfo[],
+        result as unknown as IBookInfo[],
         author,
       ).flat();
       return uniqifyBooks(fuzzyBooks);
@@ -149,8 +242,8 @@ export class BooksService {
     cachedResult: IBookGroupResult[],
     queryId: number,
     cacheKey: string,
+    query: string,
   ): Promise<string[]> {
-    // Extract raw books from grouped cached result to ensure they're saved to DB
     const rawBooksFromCache: IBookInfo[] = [];
     for (const group of cachedResult) {
       for (const groupData of Object.values(group)) {
@@ -161,12 +254,10 @@ export class BooksService {
       }
     }
 
-    // Save books to ensure they exist in DB (upsert will handle duplicates)
     if (rawBooksFromCache.length > 0) {
-      await this.saveBooks(rawBooksFromCache, queryId, cacheKey);
+      await this.saveBooks(rawBooksFromCache, queryId, cacheKey, query);
     }
 
-    // Extract book links from cached result (it's already grouped)
     return this.extractBookLinks(cachedResult);
   }
 
@@ -175,24 +266,30 @@ export class BooksService {
     telegramId: bigint,
     formattedQuery: string,
     rawBooks: IBookInfo[] | Array<{ link: string; similarity: number }>,
+    upstreamFailure?: { allFailed: boolean; errorMessage?: string },
   ) {
     if (result.length === 0) {
       await this.searchLogService.logUnsuccessfulSearch(
         telegramId,
         formattedQuery,
+        upstreamFailure?.allFailed
+          ? {
+              failed: true,
+              errorMessage:
+                upstreamFailure.errorMessage ||
+                'All upstream bookstore providers failed or timed out',
+            }
+          : undefined,
       );
     } else {
-      // Extract books with their similarity scores
       let booksWithSimilarity: Array<{ link: string; similarity: number }>;
 
       if (rawBooks.length > 0 && 'title' in rawBooks[0]) {
-        // Raw IBookInfo[] array - extract similarity
         booksWithSimilarity = (rawBooks as IBookInfo[]).map((book) => ({
           link: book.link,
           similarity: book._titleSimilarity || 0.0,
         }));
       } else {
-        // Already formatted as { link, similarity }
         booksWithSimilarity = rawBooks as Array<{
           link: string;
           similarity: number;
@@ -203,7 +300,8 @@ export class BooksService {
         telegramId,
         formattedQuery,
         booksWithSimilarity,
-        result, // Pass the grouped results that user actually saw
+        result,
+        { resultCount: result.length },
       );
     }
   }
@@ -216,7 +314,6 @@ export class BooksService {
   }
 
   async searchBook(telegramId: bigint, query: string) {
-    // Rate limiting: 20 searches per minute
     const rateLimitKey = `search_limit:${telegramId}`;
     const limitParams = [rateLimitKey, 20, 60] as const;
     const isAllowed = await this.redisService.checkRateLimit(...limitParams);
@@ -235,15 +332,17 @@ export class BooksService {
     }
 
     const formattedQuery = formatQuery(query);
-    const probablyIsbn = removeSymbolsExceptNumbers(query).length === 13;
-    const cacheKey = `search:${formattedQuery}`;
+    const digitsOnly = removeSymbolsExceptNumbers(query);
+    const probablyIsbn = digitsOnly.length === 13 || digitsOnly.length === 10;
+    const cacheKey = probablyIsbn
+      ? `search:${digitsOnly}`
+      : `search:${formattedQuery}`;
     const startTime = Date.now();
     const queryId =
       await this.booksRepository.getOrCreateQueryId(formattedQuery);
     this.logger.log(`[SEARCH START] Key: ${cacheKey}`);
 
     let cached: string | null = null;
-
     try {
       cached = await this.redisService.get(cacheKey);
     } catch (error) {
@@ -253,27 +352,161 @@ export class BooksService {
       );
     }
 
-    // If cached - return cached result and log search
     if (cached) {
       this.logger.log('Redis cache hit');
       const cachedResult = JSON.parse(cached) as IBookGroupResult[];
-      const bookLinks = await this.handleRawBooksCache(
-        cachedResult,
+      if (cachedResult.length > 0) {
+        const bookLinks = await this.handleRawBooksCache(
+          cachedResult,
+          queryId,
+          cacheKey,
+          formattedQuery,
+        );
+        const booksFromCache = bookLinks.map((link) => ({
+          link,
+          similarity: 0.0,
+        }));
+        try {
+          await this.handleSearchLog(
+            cachedResult,
+            telegramId,
+            formattedQuery,
+            booksFromCache,
+          );
+        } catch (error) {
+          this.logger.error(
+            `Failed to log search: ${error instanceof Error ? error.message : String(error)}.`,
+            error,
+          );
+        }
+        return cachedResult;
+      }
+    }
+
+    const freshCatalogBooks = await this.catalogCache.findFreshBooks(
+      formattedQuery,
+      probablyIsbn ? digitsOnly : undefined,
+    );
+    if (freshCatalogBooks.length > 0) {
+      const matchedCatalog = probablyIsbn
+        ? uniqifyBooks(freshCatalogBooks)
+        : fuzzyMatching(formattedQuery, [
+            freshCatalogBooks,
+          ] as unknown as IBookInfo[]);
+
+      const catalogGrouped = resolveAndGroupBooks(matchedCatalog);
+      if (catalogGrouped.length > 0) {
+        this.logger.log(
+          `[CATALOG CACHE HIT] Serving ${matchedCatalog.length} fresh catalog matches for "${formattedQuery}"`,
+        );
+        try {
+          await this.redisService.set(
+            cacheKey,
+            JSON.stringify(catalogGrouped),
+            CACHE_TTL,
+          );
+          await this.handleSearchLog(
+            catalogGrouped,
+            telegramId,
+            formattedQuery,
+            matchedCatalog,
+          );
+        } catch (error) {
+          this.logger.error(
+            `Failed to log catalog cache hit: ${error instanceof Error ? error.message : String(error)}.`,
+            error,
+          );
+        }
+        return catalogGrouped;
+      }
+    }
+
+    if (probablyIsbn) {
+      const isbn = digitsOnly;
+      const [yakabooIsbnOutcome, directIsbnSummary] = await Promise.all([
+        this.safeYakabooLookup('ISBN', () =>
+          this.yakabooApiService.searchByIsbn(isbn),
+        ),
+        callMultipleAPIsWithMeta(
+          isbn,
+          this.apiCalls.filter((c) => c.name !== 'Yakaboo'),
+          API_TIMEOUT,
+          this.circuitBreaker,
+        ),
+      ]);
+
+      const resolvedTitle =
+        yakabooIsbnOutcome.books[0]?.title ||
+        directIsbnSummary.resultsByStore.flat()[0]?.title;
+
+      let combinedResultsByStore: IBookInfo[][] = [
+        yakabooIsbnOutcome.books,
+        ...directIsbnSummary.resultsByStore,
+      ];
+      let failedStores = [
+        ...(yakabooIsbnOutcome.failed ? ['Yakaboo'] : []),
+        ...directIsbnSummary.failedStores,
+      ];
+      let allStoresFailed =
+        yakabooIsbnOutcome.failed && directIsbnSummary.allStoresFailed;
+
+      if (resolvedTitle) {
+        const titleSearchSummary = await callMultipleAPIsWithMeta(
+          resolvedTitle,
+          this.apiCalls,
+          API_TIMEOUT,
+          this.circuitBreaker,
+        );
+        combinedResultsByStore = titleSearchSummary.resultsByStore;
+        failedStores = titleSearchSummary.failedStores;
+        allStoresFailed = titleSearchSummary.allStoresFailed;
+      }
+
+      const staleForFailed = await this.catalogCache.findFallbackForStores(
+        resolvedTitle || formattedQuery,
+        failedStores,
+        isbn,
+      );
+      const mergedByStore = this.mergeWithCachedFallback(
+        combinedResultsByStore,
+        staleForFailed,
+      );
+
+      let fuzzyBooks = resolvedTitle
+        ? fuzzyMatching(resolvedTitle, mergedByStore as unknown as IBookInfo[])
+        : uniqifyBooks(mergedByStore.flat());
+
+      if (fuzzyBooks.length === 0) {
+        const anyCached = await this.catalogCache.findAnyCachedBooks(
+          formattedQuery,
+          isbn,
+        );
+        if (anyCached.length > 0) {
+          fuzzyBooks = uniqifyBooks(anyCached);
+        }
+      }
+
+      const endTime = Date.now();
+      this.logger.log(`Time taken (ISBN): ${endTime - startTime}ms`);
+
+      await this.saveBooks(
+        fuzzyBooks,
         queryId,
         cacheKey,
+        resolvedTitle || formattedQuery,
+        isbn,
       );
-      // Log search with viewed books
-      // For cached results, we don't have similarity scores, so use default (0.0)
-      const booksFromCache = bookLinks.map((link) => ({
-        link,
-        similarity: 0.0,
-      }));
+      const result = resolveAndGroupBooks(fuzzyBooks);
+
       try {
         await this.handleSearchLog(
-          cachedResult,
+          result,
           telegramId,
           formattedQuery,
-          booksFromCache,
+          fuzzyBooks,
+          {
+            allFailed: allStoresFailed,
+          },
         );
       } catch (error) {
         this.logger.error(
@@ -281,109 +514,114 @@ export class BooksService {
           error,
         );
       }
-      return cachedResult;
-    }
-
-    if (probablyIsbn) {
-      const isbn = removeSymbolsExceptNumbers(query);
-      const yakabooIsbnBooks = await this.yakabooApiService.searchByIsbn(isbn);
-      const isbnCacheKey = `search:${isbn}`;
-
-      if (yakabooIsbnBooks.length > 0) {
-        const title = yakabooIsbnBooks[0].title;
-        const books = await callMultipleAPIs(title, this.apiCalls);
-        const fuzzyBooks = fuzzyMatching(title, books as IBookInfo[]);
-        const endTime = Date.now();
-        this.logger.log(`Time taken: ${endTime - startTime}ms`);
-
-        await this.saveBooks(fuzzyBooks, queryId, isbnCacheKey);
-        const result = resolveAndGroupBooks(fuzzyBooks);
-
-        // Log search with viewed books
-        try {
-          await this.handleSearchLog(
-            result,
-            telegramId,
-            formattedQuery,
-            fuzzyBooks,
-          );
-        } catch (error) {
-          this.logger.error(
-            `Failed to log search: ${error instanceof Error ? error.message : String(error)}.`,
-            error,
-          );
-        }
-        return result;
-      }
-    }
-
-    const yakabooAuthorBooks =
-      await this.yakabooApiService.searchByAuthor(formattedQuery);
-
-    if (yakabooAuthorBooks.length > 0) {
-      const highAuthorSimilarityBooks = yakabooAuthorBooks.filter((book) => {
-        return (
-          stringSimilarity(formattedQuery, book?.author || '') >
-          YAKABOO_AUTHOR_SIMILARITY_THRESHOLD
-        );
-      });
-      const authorsBooks = await this.getAuthorsBooks(
-        highAuthorSimilarityBooks,
-        formattedQuery,
-      );
-
-      // Only return early if we actually found author books (query was only an author)
-      // If authorsBooks is undefined, it means the query had a title, so continue with regular search
-      if (authorsBooks && authorsBooks.length > 0) {
-        // Save all aggregated and deduplicated books once
-        await this.saveBooks(authorsBooks, queryId, cacheKey);
-        const endTime = Date.now();
-        this.logger.log(`Time taken: ${endTime - startTime}ms`);
-        const result = resolveAndGroupBooks(authorsBooks);
-
-        // Log search with viewed books
-        try {
-          await this.handleSearchLog(
-            result,
-            telegramId,
-            formattedQuery,
-            authorsBooks,
-          );
-        } catch (error) {
-          this.logger.error(
-            `Failed to log search: ${error instanceof Error ? error.message : String(error)}.`,
-            error,
-          );
-        }
-        return result;
-      }
+      return result;
     }
 
     this.logger.log(
-      `[CACHE MISS] Key: ${cacheKey}. Starting ${this.apiCalls.length} API calls.`,
+      `[CACHE MISS] Key: ${cacheKey}. Running parallel query across ${this.apiCalls.length} bookstores.`,
     );
 
-    const results = await callMultipleAPIs(formattedQuery, this.apiCalls);
-    const fuzzyBooks = fuzzyMatching(formattedQuery, results as IBookInfo[]);
+    const [yakabooAuthorOutcome, multiApiSummary] = await Promise.all([
+      this.safeYakabooLookup('author', () =>
+        this.yakabooApiService.searchByAuthor(formattedQuery),
+      ),
+      callMultipleAPIsWithMeta(
+        formattedQuery,
+        this.apiCalls,
+        API_TIMEOUT,
+        this.circuitBreaker,
+      ),
+    ]);
+
+    if (yakabooAuthorOutcome.books.length > 0) {
+      const highAuthorSimilarityBooks = yakabooAuthorOutcome.books.filter(
+        (book) =>
+          stringSimilarity(formattedQuery, book?.author || '') >
+          YAKABOO_AUTHOR_SIMILARITY_THRESHOLD,
+      );
+
+      if (highAuthorSimilarityBooks.length > 0) {
+        const authorsBooks = await this.getAuthorsBooks(
+          highAuthorSimilarityBooks,
+          formattedQuery,
+        );
+
+        if (authorsBooks && authorsBooks.length > 0) {
+          await this.saveBooks(authorsBooks, queryId, cacheKey, formattedQuery);
+          const endTime = Date.now();
+          this.logger.log(`Time taken (author): ${endTime - startTime}ms`);
+          const result = resolveAndGroupBooks(authorsBooks);
+
+          try {
+            await this.handleSearchLog(
+              result,
+              telegramId,
+              formattedQuery,
+              authorsBooks,
+            );
+          } catch (error) {
+            this.logger.error(
+              `Failed to log search: ${error instanceof Error ? error.message : String(error)}.`,
+              error,
+            );
+          }
+          return result;
+        }
+      }
+    }
+
+    const staleForFailedStores = await this.catalogCache.findFallbackForStores(
+      formattedQuery,
+      multiApiSummary.failedStores,
+    );
+    const mergedResultsByStore = this.mergeWithCachedFallback(
+      multiApiSummary.resultsByStore,
+      staleForFailedStores,
+    );
+
+    let fuzzyBooks = fuzzyMatching(
+      formattedQuery,
+      mergedResultsByStore as unknown as IBookInfo[],
+    );
+
+    if (fuzzyBooks.length === 0) {
+      const staleAny =
+        await this.catalogCache.findAnyCachedBooks(formattedQuery);
+      if (staleAny.length > 0) {
+        const matchedStale = fuzzyMatching(formattedQuery, [
+          staleAny,
+        ] as unknown as IBookInfo[]);
+        fuzzyBooks =
+          matchedStale.length > 0 ? matchedStale : uniqifyBooks(staleAny);
+      }
+    }
+
     const endTime = Date.now();
     this.logger.log(`Time taken: ${endTime - startTime}ms`);
 
-    await this.saveBooks(fuzzyBooks, queryId, cacheKey);
-    // this.logger.log(resolveAndGroupBooks(fuzzyBooks));
+    await this.saveBooks(fuzzyBooks, queryId, cacheKey, formattedQuery);
     const result = resolveAndGroupBooks(fuzzyBooks);
 
-    // Extract book links from raw books (what was saved to DB) for linking
     const uniqueBookLinks = this.getUniqueBookLinks(fuzzyBooks);
-
     this.logger.log(
       `Extracted ${uniqueBookLinks.length} unique book links from raw books`,
     );
+
     try {
       await this.handleSearchLog(
         result,
         telegramId,
         formattedQuery,
         fuzzyBooks,
+        {
+          allFailed: multiApiSummary.allStoresFailed,
+          errorMessage: multiApiSummary.allStoresFailed
+            ? multiApiSummary.outcomes
+                .map((o) => `${o.name}: ${o.errorMessage ?? 'failed'}`)
+                .slice(0, 3)
+                .join('; ')
+            : undefined,
+        },
       );
     } catch (error) {
       this.logger.error(
@@ -391,6 +629,7 @@ export class BooksService {
         error,
       );
     }
+
     return result;
   }
 }

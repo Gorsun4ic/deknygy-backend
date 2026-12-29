@@ -1,5 +1,6 @@
 export const API_URL =
   process.env.VIVAT_API_URL || 'https://api.multisearch.io';
+export const API_KEY = process.env.VIVAT_API_KEY || '';
 export const BASE_URL = process.env.VIVAT_BASE_URL || 'https://vivat.com.ua';
 export const STORE_NAME = process.env.VIVAT_STORE_NAME || 'Vivat';
 export const API_LIMIT = Number(process.env.VIVAT_API_LIMIT) || 10;

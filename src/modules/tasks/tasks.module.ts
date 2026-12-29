@@ -8,9 +8,18 @@ import { BotReportsModule } from '../webhooks/bot.reports.module';
 import { BotReportsService } from '../webhooks/bot.reports.service';
 import { HttpModule } from '@nestjs/axios';
 import { ConfigModule } from '@nestjs/config';
+import { HealthCheckModule } from '../health-check/health-check.module';
+import { BooksModule } from '../books/books.module';
 
 @Module({
-  imports: [AnalyticsModule, BotReportsModule, HttpModule, ConfigModule],
+  imports: [
+    AnalyticsModule,
+    BotReportsModule,
+    HttpModule,
+    ConfigModule,
+    HealthCheckModule,
+    BooksModule,
+  ],
   controllers: [TasksController],
   providers: [
     TasksService,

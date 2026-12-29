@@ -1,36 +1,96 @@
-import { Injectable, OnModuleInit, OnModuleDestroy } from '@nestjs/common';
+import {
+  Injectable,
+  Logger,
+  OnModuleInit,
+  OnModuleDestroy,
+} from '@nestjs/common';
 import Redis from 'ioredis';
+
+interface MemoryEntry {
+  value: string;
+  expiresAt?: number;
+}
 
 @Injectable()
 export class RedisService implements OnModuleInit, OnModuleDestroy {
-  private client: Redis;
+  private readonly logger = new Logger(RedisService.name);
+  private client: Redis | null = null;
+  private useMemoryFallback = false;
+  private readonly memoryStore = new Map<string, MemoryEntry>();
+  private readonly rateLimitStore = new Map<string, number[]>();
 
-  onModuleInit() {
+  async onModuleInit() {
+    const redisUrl = process.env.REDIS_URL;
+    if (!redisUrl) {
+      this.useMemoryFallback = true;
+      this.logger.warn(
+        'REDIS_URL is not set — using in-memory fallback for RedisService',
+      );
+      return;
+    }
+
     try {
-      const redisUrl = process.env.REDIS_URL || 'redis://localhost:6379';
-      this.client = new Redis(redisUrl);
+      this.client = new Redis(redisUrl, {
+        lazyConnect: true,
+        maxRetriesPerRequest: 1,
+        retryStrategy: () => null,
+      });
 
       this.client.on('error', (err) => {
-        console.error('Redis connection error:', err);
+        if (!this.useMemoryFallback) {
+          this.logger.warn(
+            `Redis connection error — switching to in-memory fallback: ${err.message}`,
+          );
+          this.useMemoryFallback = true;
+        }
       });
 
       this.client.on('connect', () => {
-        console.log('✅ Redis connected');
+        this.logger.log('Redis connected');
       });
+
+      await this.client.connect();
     } catch (error) {
-      console.error('Failed to initialize Redis:', error);
+      this.logger.warn(
+        `Failed to connect to Redis — using in-memory fallback: ${error instanceof Error ? error.message : String(error)}`,
+      );
+      this.useMemoryFallback = true;
+      this.client?.disconnect();
+      this.client = null;
     }
   }
 
   async onModuleDestroy() {
-    await this.client.quit();
+    if (this.client && !this.useMemoryFallback) {
+      await this.client.quit().catch(() => undefined);
+    }
+  }
+
+  private getMemoryValue(key: string): string | null {
+    const entry = this.memoryStore.get(key);
+    if (!entry) {
+      return null;
+    }
+    if (entry.expiresAt !== undefined && Date.now() > entry.expiresAt) {
+      this.memoryStore.delete(key);
+      return null;
+    }
+    return entry.value;
   }
 
   async get(key: string): Promise<string | null> {
+    if (this.useMemoryFallback || !this.client) {
+      return Promise.resolve(this.getMemoryValue(key));
+    }
     return this.client.get(key);
   }
 
   async set(key: string, value: string, ttlSeconds?: number): Promise<void> {
+    if (this.useMemoryFallback || !this.client) {
+      const expiresAt = ttlSeconds ? Date.now() + ttlSeconds * 1000 : undefined;
+      this.memoryStore.set(key, { value, expiresAt });
+      return Promise.resolve();
+    }
     if (ttlSeconds) {
       await this.client.set(key, value, 'EX', ttlSeconds);
     } else {
@@ -39,6 +99,10 @@ export class RedisService implements OnModuleInit, OnModuleDestroy {
   }
 
   async del(key: string): Promise<void> {
+    if (this.useMemoryFallback || !this.client) {
+      this.memoryStore.delete(key);
+      return Promise.resolve();
+    }
     await this.client.del(key);
   }
 
@@ -57,6 +121,19 @@ export class RedisService implements OnModuleInit, OnModuleDestroy {
     const rateLimitKey = `rate_limit:${key}`;
     const now = Date.now();
     const windowStart = now - windowSeconds * 1000;
+
+    if (this.useMemoryFallback || !this.client) {
+      const timestamps = (this.rateLimitStore.get(rateLimitKey) || []).filter(
+        (ts) => ts > windowStart,
+      );
+      if (timestamps.length >= limit) {
+        this.rateLimitStore.set(rateLimitKey, timestamps);
+        return Promise.resolve(false);
+      }
+      timestamps.push(now);
+      this.rateLimitStore.set(rateLimitKey, timestamps);
+      return Promise.resolve(true);
+    }
 
     // Use a sorted set to store request timestamps
     // Remove old entries outside the window
@@ -93,6 +170,14 @@ export class RedisService implements OnModuleInit, OnModuleDestroy {
     const now = Date.now();
     const windowStart = now - windowSeconds * 1000;
 
+    if (this.useMemoryFallback || !this.client) {
+      const timestamps = (this.rateLimitStore.get(rateLimitKey) || []).filter(
+        (ts) => ts > windowStart,
+      );
+      this.rateLimitStore.set(rateLimitKey, timestamps);
+      return Promise.resolve(Math.max(0, limit - timestamps.length));
+    }
+
     // Remove old entries outside the window
     await this.client.zremrangebyscore(rateLimitKey, 0, windowStart);
 
@@ -103,7 +188,7 @@ export class RedisService implements OnModuleInit, OnModuleDestroy {
   }
 
   async getJson<T>(key: string): Promise<T | null> {
-    const data = await this.client.get(key);
+    const data = await this.get(key);
     return data ? (JSON.parse(data) as T) : null;
   }
 
@@ -112,13 +197,9 @@ export class RedisService implements OnModuleInit, OnModuleDestroy {
     value: object,
     ttlSeconds?: number,
   ): Promise<void> {
-    const stringValue = JSON.stringify(value, (key, val) =>
+    const stringValue = JSON.stringify(value, (_k, val) =>
       typeof val === 'bigint' ? val.toString() : (val as unknown as string),
     );
-    if (ttlSeconds) {
-      await this.client.set(key, stringValue, 'EX', ttlSeconds);
-    } else {
-      await this.client.set(key, stringValue);
-    }
+    await this.set(key, stringValue, ttlSeconds);
   }
 }
