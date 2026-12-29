@@ -59,43 +59,88 @@ export class TelegramAlertService {
     ].join('\n');
   }
 
+  private parseAdminChatIds(raw?: string): string[] {
+    if (!raw || !raw.trim()) return [];
+    const trimmed = raw.trim();
+
+    if (trimmed.startsWith('[')) {
+      try {
+        const parsed: unknown = JSON.parse(trimmed);
+        if (Array.isArray(parsed)) {
+          return Array.from(
+            new Set(
+              parsed
+                .map((id) => String(id).trim())
+                .filter((id) => id.length > 0),
+            ),
+          );
+        }
+      } catch {
+        // Fall back to delimiter splitting below
+      }
+    }
+
+    return Array.from(
+      new Set(
+        trimmed
+          .replace(/^\[|\]$/g, '')
+          .split(/[\s,;]+/)
+          .map((id) => id.replace(/^["']|["']$/g, '').trim())
+          .filter((id) => id.length > 0),
+      ),
+    );
+  }
+
   async sendStoreHealthAlert(
     payload: StoreHealthAlertPayload,
   ): Promise<boolean> {
-    const adminChatId = (
-      this.getEnv('ADMIN_CHAT_ID') ||
+    const rawAdminIds =
+      this.getEnv('ADMIN_IDS') ||
       this.getEnv('ADMIN_ID') ||
+      this.getEnv('ADMIN_CHAT_ID') ||
+      '';
+    const adminChatIds = this.parseAdminChatIds(rawAdminIds);
+    const botToken = (
+      this.getEnv('BOT_TOKEN') ||
+      this.getEnv('TELEGRAM_BOT_TOKEN') ||
       ''
     ).trim();
-    const botToken = (this.getEnv('TELEGRAM_BOT_TOKEN') || '').trim();
     const webhookUrl = (
       this.getEnv('BOT_WEBHOOK_HEALTH_ALERT_URL') || ''
     ).trim();
 
     const text = this.formatAlertMessage(payload);
 
-    if (botToken && adminChatId) {
-      try {
-        const endpoint = `https://api.telegram.org/bot${encodeURIComponent(botToken)}/sendMessage`;
-        await firstValueFrom(
-          this.httpService.post(
-            endpoint,
-            {
-              chat_id: adminChatId,
-              text,
-              disable_web_page_preview: true,
-            },
-            { timeout: 8000 },
-          ),
-        );
-        this.logger.log(
-          `[TelegramAlert] Sent health alert for "${payload.storeName}" to chat ${adminChatId}`,
-        );
+    if (botToken && adminChatIds.length > 0) {
+      const endpoint = `https://api.telegram.org/bot${encodeURIComponent(botToken)}/sendMessage`;
+      let deliveredCount = 0;
+
+      for (const chatId of adminChatIds) {
+        try {
+          await firstValueFrom(
+            this.httpService.post(
+              endpoint,
+              {
+                chat_id: chatId,
+                text,
+                disable_web_page_preview: true,
+              },
+              { timeout: 8000 },
+            ),
+          );
+          deliveredCount += 1;
+          this.logger.log(
+            `[TelegramAlert] Sent health alert for "${payload.storeName}" to chat ${chatId}`,
+          );
+        } catch (error) {
+          this.logger.error(
+            `[TelegramAlert] Failed to send Telegram Bot API alert for "${payload.storeName}" to chat ${chatId}: ${error instanceof Error ? error.message : String(error)}`,
+          );
+        }
+      }
+
+      if (deliveredCount > 0) {
         return true;
-      } catch (error) {
-        this.logger.error(
-          `[TelegramAlert] Failed to send Telegram Bot API alert for "${payload.storeName}": ${error instanceof Error ? error.message : String(error)}`,
-        );
       }
     }
 
@@ -106,7 +151,8 @@ export class TelegramAlertService {
           this.httpService.post(
             webhookUrl,
             {
-              chatId: adminChatId || undefined,
+              chatId: adminChatIds[0] || undefined,
+              chatIds: adminChatIds.length > 0 ? adminChatIds : undefined,
               message: text,
               alert: payload,
             },
@@ -128,7 +174,7 @@ export class TelegramAlertService {
     }
 
     this.logger.warn(
-      `[TelegramAlert] Alert NOT delivered for "${payload.storeName}" (configure TELEGRAM_BOT_TOKEN + ADMIN_CHAT_ID or BOT_WEBHOOK_HEALTH_ALERT_URL). Alert body:\n${text}`,
+      `[TelegramAlert] Alert NOT delivered for "${payload.storeName}" (configure BOT_TOKEN + ADMIN_IDS or BOT_WEBHOOK_HEALTH_ALERT_URL). Alert body:\n${text}`,
     );
     return false;
   }
