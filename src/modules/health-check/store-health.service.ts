@@ -9,6 +9,44 @@ import {
   selectGoldenSubset,
 } from './constants/golden-queries';
 import { TelegramAlertService } from './telegram-alert.service';
+import { PrismaService } from '../prisma/prisma.service';
+
+export type AdminStoreHealthStatus = 'ok' | 'degraded' | 'down';
+
+export interface AdminStoreHealthItem {
+  store_name: string;
+  status: AdminStoreHealthStatus;
+  last_checked_at: string;
+  error_rate: number;
+  avg_latency_ms: number;
+  last_error_snippet: string | null;
+}
+
+export interface AdminHealthResponse {
+  checked_at: string;
+  stores: AdminStoreHealthItem[];
+}
+
+export function classifyStoreStatus(
+  report: StoreHealthReport,
+): AdminStoreHealthStatus {
+  if (report.healthy) {
+    return 'ok';
+  }
+  const allFailed =
+    report.queriesRun > 0 && report.failedQueries >= report.queriesRun;
+  if (allFailed || report.totalResults === 0 || report.errorRate >= 0.8) {
+    return 'down';
+  }
+  return 'degraded';
+}
+
+function normalizePersistedStatus(status: string): AdminStoreHealthStatus {
+  if (status === 'ok' || status === 'degraded' || status === 'down') {
+    return status;
+  }
+  return 'degraded';
+}
 
 export interface QueryProbeResult {
   query: string;
@@ -100,6 +138,7 @@ export class StoreHealthService {
     private readonly booksService: BooksService,
     private readonly telegramAlertService: TelegramAlertService,
     @Optional() private readonly configService?: ConfigService,
+    @Optional() private readonly prisma?: PrismaService,
   ) {}
 
   private getNumberConfig(key: string, fallback: number): number {
@@ -111,6 +150,129 @@ export class StoreHealthService {
 
   getLatestReport(): HealthCheckRunReport | null {
     return this.latestReport;
+  }
+
+  formatRunReportForAdmin(
+    runReport: HealthCheckRunReport,
+  ): AdminHealthResponse {
+    const stores: AdminStoreHealthItem[] = [...runReport.stores]
+      .sort((a, b) => a.storeName.localeCompare(b.storeName))
+      .map((report) => ({
+        store_name: report.storeName,
+        status: classifyStoreStatus(report),
+        last_checked_at: report.checkedAt,
+        error_rate: report.errorRate,
+        avg_latency_ms: report.avgLatencyMs,
+        last_error_snippet: report.errorSnippet
+          ? report.errorSnippet.slice(0, 300)
+          : null,
+      }));
+
+    return {
+      checked_at: runReport.completedAt,
+      stores,
+    };
+  }
+
+  private async persistSnapshots(
+    storeReports: StoreHealthReport[],
+  ): Promise<void> {
+    if (!this.prisma) return;
+
+    try {
+      await Promise.all(
+        storeReports.map((report) => {
+          const status = classifyStoreStatus(report);
+          const lastCheckedAt = new Date(report.checkedAt);
+          const lastErrorSnippet = report.errorSnippet
+            ? report.errorSnippet.slice(0, 300)
+            : null;
+
+          return this.prisma!.storeHealthSnapshot.upsert({
+            where: { storeName: report.storeName },
+            create: {
+              storeName: report.storeName,
+              status,
+              lastCheckedAt,
+              errorRate: report.errorRate,
+              avgLatencyMs: report.avgLatencyMs,
+              lastErrorSnippet,
+            },
+            update: {
+              status,
+              lastCheckedAt,
+              errorRate: report.errorRate,
+              avgLatencyMs: report.avgLatencyMs,
+              lastErrorSnippet,
+            },
+          });
+        }),
+      );
+    } catch (error) {
+      this.logger.warn(
+        `[HEALTH CHECK] Failed to persist store health snapshots: ${error instanceof Error ? error.message : String(error)}`,
+      );
+    }
+  }
+
+  async getAdminHealthSummary(): Promise<AdminHealthResponse> {
+    if (this.prisma) {
+      try {
+        const snapshots = await this.prisma.storeHealthSnapshot.findMany({
+          orderBy: { storeName: 'asc' },
+        });
+
+        if (snapshots.length > 0) {
+          let latestMs = 0;
+          const stores: AdminStoreHealthItem[] = snapshots.map((snapshot) => {
+            const checkedDate =
+              snapshot.lastCheckedAt instanceof Date
+                ? snapshot.lastCheckedAt
+                : new Date(snapshot.lastCheckedAt);
+            const ms = checkedDate.getTime();
+            if (ms > latestMs) {
+              latestMs = ms;
+            }
+            return {
+              store_name: snapshot.storeName,
+              status: normalizePersistedStatus(snapshot.status),
+              last_checked_at: checkedDate.toISOString(),
+              error_rate: Number(snapshot.errorRate ?? 0),
+              avg_latency_ms: Math.round(Number(snapshot.avgLatencyMs ?? 0)),
+              last_error_snippet: snapshot.lastErrorSnippet ?? null,
+            };
+          });
+
+          return {
+            checked_at:
+              latestMs > 0
+                ? new Date(latestMs).toISOString()
+                : new Date().toISOString(),
+            stores,
+          };
+        }
+      } catch (error) {
+        this.logger.warn(
+          `[HEALTH CHECK] Failed to read persisted store health snapshots: ${error instanceof Error ? error.message : String(error)}`,
+        );
+      }
+    }
+
+    if (this.latestReport) {
+      return this.formatRunReportForAdmin(this.latestReport);
+    }
+
+    return {
+      checked_at: new Date().toISOString(),
+      stores: [],
+    };
+  }
+
+  async runAndGetAdminHealth(
+    options: SmokeTestOptions = {},
+  ): Promise<AdminHealthResponse> {
+    const report = await this.runSmokeTest(options);
+    return this.formatRunReportForAdmin(report);
   }
 
   private async probeSingleQuery(
@@ -311,6 +473,7 @@ export class StoreHealthService {
     };
 
     this.latestReport = runReport;
+    await this.persistSnapshots(storeReports);
     this.logger.log(
       `[HEALTH CHECK DONE] runId=${runId} healthy=${runReport.healthyStores}/${runReport.totalStores} alertsSent=${alertsSent} duration=${runReport.durationMs}ms`,
     );

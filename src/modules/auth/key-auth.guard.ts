@@ -17,10 +17,21 @@ export class KeyAuthGuard implements CanActivate {
   canActivate(context: ExecutionContext): boolean {
     const request = context.switchToHttp().getRequest<Request>();
 
+    if (request.method === 'OPTIONS') {
+      return true;
+    }
+
+    const rawPath = request.path ?? request.originalUrl ?? request.url ?? '';
+    const reqPath = rawPath.split('?')[0];
+
     if (
       request.method === 'GET' &&
-      (request.path === '/' || request.path === '/health')
+      (reqPath === '/' || reqPath === '/health')
     ) {
+      return true;
+    }
+
+    if (reqPath === '/api/admin' || reqPath.startsWith('/api/admin/')) {
       return true;
     }
 

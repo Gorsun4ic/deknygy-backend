@@ -24,6 +24,8 @@ const PRISMA_MODELS = new Set([
   'bookPrice',
   'cacheLog',
   'viewedBook',
+  'storeHealthSnapshot',
+  'broadcastJob',
 ]);
 
 function createMockModelDelegate() {

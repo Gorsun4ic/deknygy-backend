@@ -12,6 +12,7 @@ import { UserSyncInterceptor } from './common/interceptors/usersync.interceptor'
 import { TasksModule } from './modules/tasks/tasks.module';
 import { AppController } from './app.controller';
 import { ProxyPoolModule } from './modules/common/http/proxy-pool.module';
+import { AdminModule } from './modules/admin/admin.module';
 
 @Module({
   controllers: [AppController],
@@ -30,6 +31,7 @@ import { ProxyPoolModule } from './modules/common/http/proxy-pool.module';
       },
     ]),
     TasksModule,
+    AdminModule,
   ],
   providers: [
     {
