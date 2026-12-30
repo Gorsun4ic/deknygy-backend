@@ -1,6 +1,7 @@
 import { type IBookInfo } from '../../common/interfaces/api/book.info';
 import { uniqifyBooks } from '../lib/unuiqifyBooks';
 import { phoneticSimilarity, toPhoneticKey } from './phonetic.util';
+import { applyMerchRankingPenalty } from './merch-penalty.util';
 
 /**
  * Additive phonetic/transliteration matcher used as a fallback when standard
@@ -50,7 +51,7 @@ export function matchBooksPhonetically(
     } else if (
       queryPhonetic.length >= 4 &&
       (titlePhonetic.includes(queryPhonetic) ||
-        queryPhonetic.includes(titlePhonetic))
+        (titlePhonetic.length >= 4 && queryPhonetic.includes(titlePhonetic)))
     ) {
       titleScore = Math.max(titleScore, 0.88);
     } else if (queryTokens.length > 0) {
@@ -100,5 +101,8 @@ export function matchBooksPhonetically(
   }
 
   scored.sort((a, b) => b.score - a.score);
-  return uniqifyBooks(scored.map((entry) => entry.book));
+  return applyMerchRankingPenalty(
+    uniqifyBooks(scored.map((entry) => entry.book)),
+    queryTitle,
+  );
 }

@@ -82,6 +82,7 @@ export function toPhoneticKey(text: string | null | undefined): string {
     .replace(/ph/g, 'f')
     .replace(/kh/g, 'g')
     .replace(/h/g, 'g')
+    .replace(/w/g, 'v')
     .replace(/z/g, 'c')
     .replace(/y/g, 'i')
     // Restore digraphs
@@ -129,4 +130,71 @@ function getNgrams(value: string, n: number): Set<string> {
     grams.add(padded.slice(i, i + n));
   }
   return grams;
+}
+
+/**
+ * Extracts the contiguous canonical spelling span from a matched catalog title that corresponds
+ * to a user's misspelled or transliterated query.
+ * Examples:
+ * - ("гарі потер", "Гаррі Поттер і філософський камінь") -> "Гаррі Поттер"
+ * - ("інтермецо", "Intermezzo") -> "Intermezzo"
+ */
+export function extractCanonicalQuerySpan(
+  userQuery: string | null | undefined,
+  canonicalTitle: string | null | undefined,
+): string | null {
+  if (!userQuery || !canonicalTitle) return null;
+  const queryPhon = toPhoneticKey(userQuery);
+  const titlePhon = toPhoneticKey(canonicalTitle);
+  if (!queryPhon || !titlePhon) return null;
+
+  if (queryPhon === titlePhon) {
+    return canonicalTitle.trim();
+  }
+
+  const rawWords = normalizeUkrainianApostrophes(canonicalTitle)
+    .split(/\s+/)
+    .map((word) => word.replace(/^[^\p{L}\p{N}]+|[^\p{L}\p{N}]+$/gu, ''))
+    .filter(Boolean);
+
+  if (rawWords.length === 0) {
+    return null;
+  }
+
+  const queryTokenCount = queryPhon.split(/\s+/).filter(Boolean).length;
+  const minLen = Math.max(1, queryTokenCount - 1);
+  const maxLen = Math.min(rawWords.length, queryTokenCount + 1);
+
+  let bestSpan: string | null = null;
+  let bestScore = 0;
+
+  for (let len = minLen; len <= maxLen; len += 1) {
+    for (let start = 0; start <= rawWords.length - len; start += 1) {
+      const candidate = rawWords.slice(start, start + len).join(' ');
+      const candPhon = toPhoneticKey(candidate);
+      if (!candPhon) continue;
+
+      let score = phoneticSimilarity(queryPhon, candPhon);
+      if (candPhon === queryPhon) {
+        score = 1.0;
+      }
+
+      // Slightly prefer spans matching the exact query token count on ties
+      const lengthBonus = len === queryTokenCount ? 0.01 : 0;
+      if (score + lengthBonus > bestScore) {
+        bestScore = score + lengthBonus;
+        bestSpan = candidate;
+      }
+    }
+  }
+
+  if (bestSpan && bestScore >= 0.82) {
+    return bestSpan;
+  }
+
+  if (phoneticSimilarity(userQuery, canonicalTitle) >= 0.82) {
+    return canonicalTitle.trim();
+  }
+
+  return null;
 }

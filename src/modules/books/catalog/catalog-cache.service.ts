@@ -8,7 +8,15 @@ import {
 } from '../../common/interfaces/api/book.info';
 import { normalizeString } from '../utils/normalizeString';
 import { normalizeIsbn } from '../utils/isbn.util';
-import { phoneticSimilarity, toPhoneticKey } from '../utils/phonetic.util';
+import {
+  extractCanonicalQuerySpan,
+  phoneticSimilarity,
+  toPhoneticKey,
+} from '../utils/phonetic.util';
+import {
+  isMerchTitle,
+  queryExplicitlyRequestsMerch,
+} from '../utils/merch-penalty.util';
 
 export interface CachedCatalogEntry extends IBookInfo {
   updatedAt: string;
@@ -24,6 +32,7 @@ export interface LocalIsbnLookupResult {
 export interface LocalMatchMetadata {
   isbn?: string;
   title?: string;
+  correctedQuery?: string;
   books: IBookInfo[];
 }
 
@@ -275,6 +284,8 @@ export class CatalogCacheService {
       .split(/\s+/)
       .filter((token) => token.length >= 3);
 
+    const allowMerch = queryExplicitlyRequestsMerch(query);
+
     const scored = entries
       .map((entry) => {
         const titleSim = phoneticSimilarity(query, entry.title);
@@ -287,7 +298,7 @@ export class CatalogCacheService {
           } else if (
             queryPhonetic.length >= 4 &&
             (titlePhon.includes(queryPhonetic) ||
-              queryPhonetic.includes(titlePhon))
+              (titlePhon.length >= 4 && queryPhonetic.includes(titlePhon)))
           ) {
             score = Math.max(score, 0.88);
           }
@@ -307,10 +318,22 @@ export class CatalogCacheService {
           }
         }
 
-        return { entry, score };
+        const isMerch = !allowMerch && isMerchTitle(entry.title);
+        if (isMerch) {
+          score -= 0.35;
+        }
+
+        return { entry, score, isMerch };
       })
-      .filter((item) => item.score >= 0.62)
-      .sort((a, b) => b.score - a.score);
+      .filter(
+        (item) => item.score >= 0.62 || (item.isMerch && item.score >= 0.4),
+      )
+      .sort((a, b) => {
+        if (a.isMerch !== b.isMerch) {
+          return a.isMerch ? 1 : -1;
+        }
+        return b.score - a.score;
+      });
 
     if (scored.length === 0) {
       return { books: [] };
@@ -319,31 +342,76 @@ export class CatalogCacheService {
     const matchedBooks = scored.map(({ entry }) =>
       this.toBookInfo(entry, !this.isFresh(entry.updatedAt)),
     );
+    const primaryNonMerch =
+      scored.find((item) => !item.isMerch)?.entry ?? scored[0].entry;
     const isbn =
+      scored
+        .filter((item) => !item.isMerch)
+        .map((item) => normalizeIsbn(item.entry.isbn))
+        .find((val): val is string => Boolean(val)) ??
       matchedBooks
         .map((book) => normalizeIsbn(book.isbn))
-        .find((val): val is string => Boolean(val)) ?? undefined;
-    const title = matchedBooks[0]?.title;
+        .find((val): val is string => Boolean(val)) ??
+      undefined;
+    const title = primaryNonMerch.title;
+    const correctedQuery =
+      extractCanonicalQuerySpan(query, primaryNonMerch.title) ?? undefined;
 
-    return { isbn, title, books: matchedBooks };
+    return { isbn, title, correctedQuery, books: matchedBooks };
   }
 
   /**
    * Loads local DB books written by a specific author (used for author-only queries).
+   * Matches via BookAuthor join links, canonical author name, phonetic author, and surname tokens.
    */
-  async findBooksByAuthor(authorName: string): Promise<IBookInfo[]> {
+  async findBooksByAuthor(
+    authorName: string,
+    authorId?: number,
+  ): Promise<IBookInfo[]> {
     const phoneticAuthor = toPhoneticKey(authorName);
     if (!phoneticAuthor || phoneticAuthor.length < 3) {
       return [];
     }
 
+    const orConditions: Array<Record<string, unknown>> = [
+      { author: { contains: authorName, mode: 'insensitive' } },
+      { phoneticAuthor: { contains: phoneticAuthor } },
+    ];
+
+    if (typeof authorId === 'number' && authorId > 0) {
+      orConditions.push({
+        bookAuthors: {
+          some: { authorId },
+        },
+      });
+    }
+
+    // Add surname / significant token fallbacks (e.g. "Жадан" from "Сергій Жадан")
+    const rawTokens = authorName
+      .split(/\s+/)
+      .map((t) => t.replace(/[^\p{L}\p{N}ʼ'’-]+/gu, '').trim())
+      .filter((t) => t.length >= 4);
+
+    // Prefer the last token (surname) when multiple tokens are present
+    const surnameCandidates =
+      rawTokens.length >= 2 ? [rawTokens[rawTokens.length - 1]] : rawTokens;
+
+    for (const token of surnameCandidates) {
+      orConditions.push({
+        author: { contains: token, mode: 'insensitive' },
+      });
+      const tokenPhonetic = toPhoneticKey(token);
+      if (tokenPhonetic.length >= 4) {
+        orConditions.push({
+          phoneticAuthor: { contains: tokenPhonetic },
+        });
+      }
+    }
+
     try {
       const dbBooks = await this.prisma.book.findMany({
         where: {
-          OR: [
-            { author: { contains: authorName, mode: 'insensitive' } },
-            { phoneticAuthor: { contains: phoneticAuthor } },
-          ],
+          OR: orConditions,
         },
         include: {
           store: true,
@@ -353,7 +421,8 @@ export class CatalogCacheService {
             take: 1,
           },
         },
-        take: 40,
+        orderBy: { updatedAt: 'desc' },
+        take: 60,
       });
 
       if (!Array.isArray(dbBooks) || dbBooks.length === 0) {

@@ -8,6 +8,7 @@ import {
 } from '../utils/phonetic.util';
 
 export interface ResolvedLocalAuthor {
+  authorId?: number;
   author: string;
   matchedAlias: string;
   title: string;
@@ -387,7 +388,52 @@ export class AuthorCatalogService {
   }
 
   /**
-   * Resolves an author from the local Author/AuthorAlias tables (exact + phonetic + pg_trgm)
+   * Checks if a candidate author's normalized/phonetic name contains a whole token matching the span
+   * (e.g. "жадан" -> "сергій жадан", "орвел" -> "джордж орвелл" / "george orwell").
+   */
+  private matchAuthorByWholeToken(
+    span: CandidateSpan,
+    authorNormalized: string,
+    authorPhonetic: string,
+  ): boolean {
+    if (
+      authorNormalized === span.normalized ||
+      authorPhonetic === span.phoneticKey
+    ) {
+      return true;
+    }
+
+    const normTokens = authorNormalized.split(/\s+/).filter(Boolean);
+    const phonTokens = authorPhonetic.split(/\s+/).filter(Boolean);
+
+    if (span.tokenCount === 1) {
+      if (
+        normTokens.includes(span.normalized) ||
+        phonTokens.includes(span.phoneticKey)
+      ) {
+        return true;
+      }
+      return phonTokens.some(
+        (token) =>
+          token.length >= 4 &&
+          phoneticSimilarity(span.phoneticKey, token) >= 0.8,
+      );
+    }
+
+    // Multi-token span: every significant token in span must match a token in author
+    const spanPhonTokens = span.phoneticKey
+      .split(/\s+/)
+      .filter((t) => t.length >= 3);
+    if (spanPhonTokens.length === 0) {
+      return false;
+    }
+    return spanPhonTokens.every((st) =>
+      phonTokens.some((at) => at === st || phoneticSimilarity(st, at) >= 0.8),
+    );
+  }
+
+  /**
+   * Resolves an author from the local Author/AuthorAlias tables (exact + surname token + phonetic + pg_trgm)
    * BEFORE falling back to external providers like Yakaboo.
    */
   async resolveAuthorFromQuery(
@@ -398,7 +444,7 @@ export class AuthorCatalogService {
       return null;
     }
 
-    // 1. Exact lookup on normalizedName or phoneticKey
+    // 1. Exact lookup on AuthorAlias normalizedName or phoneticKey
     const normalizedCandidates = [...new Set(spans.map((s) => s.normalized))];
     const phoneticCandidates = [...new Set(spans.map((s) => s.phoneticKey))];
 
@@ -425,6 +471,7 @@ export class AuthorCatalogService {
           );
           if (direct?.author) {
             return {
+              authorId: direct.author.id,
               author: direct.author.canonicalName,
               matchedAlias: direct.alias,
               title: span.remainingTitle,
@@ -439,6 +486,7 @@ export class AuthorCatalogService {
           );
           if (phonetic?.author) {
             return {
+              authorId: phonetic.author.id,
               author: phonetic.author.canonicalName,
               matchedAlias: phonetic.alias,
               title: span.remainingTitle,
@@ -453,16 +501,77 @@ export class AuthorCatalogService {
       );
     }
 
-    // 2. Fuzzy pg_trgm lookup on normalizedName and phoneticKey (parameterized Prisma.sql)
+    // 2. Direct Author table lookup (full name + individual surname tokens + phonetic key)
+    if (typeof this.prisma.author?.findMany === 'function') {
+      try {
+        const authorOrConditions: Array<Record<string, unknown>> = [
+          { normalizedName: { in: normalizedCandidates } },
+          { phoneticKey: { in: phoneticCandidates } },
+        ];
+
+        for (const span of spans) {
+          if (span.normalized.length >= 4) {
+            authorOrConditions.push({
+              normalizedName: { contains: span.normalized },
+            });
+          }
+          if (span.phoneticKey.length >= 4) {
+            authorOrConditions.push({
+              phoneticKey: { contains: span.phoneticKey },
+            });
+          }
+        }
+
+        const directAuthors = await this.prisma.author.findMany({
+          where: { OR: authorOrConditions },
+          take: 30,
+        });
+
+        if (Array.isArray(directAuthors) && directAuthors.length > 0) {
+          for (const span of spans) {
+            const matchedAuthor = directAuthors.find((a) => {
+              if (!a?.canonicalName) return false;
+              const norm =
+                a.normalizedName || normalizeAuthorText(a.canonicalName);
+              const phon = a.phoneticKey || toPhoneticKey(a.canonicalName);
+              return this.matchAuthorByWholeToken(span, norm, phon);
+            });
+
+            if (matchedAuthor) {
+              return {
+                authorId: matchedAuthor.id,
+                author: matchedAuthor.canonicalName,
+                matchedAlias: span.phrase,
+                title: span.remainingTitle,
+                isAuthorOnly: span.remainingTitle.length === 0,
+              };
+            }
+          }
+        }
+      } catch (error) {
+        this.logger.warn(
+          `Direct Author table lookup failed: ${error instanceof Error ? error.message : String(error)}`,
+        );
+      }
+    }
+
+    // 3. Fuzzy pg_trgm lookup on AuthorAlias and Author (parameterized Prisma.sql)
     const fuzzySpans = spans
       .filter((s) => s.normalized.length >= 4)
       .slice(0, 4);
 
     for (const span of fuzzySpans) {
       try {
-        const minThreshold = span.remainingTitle.length === 0 ? 0.72 : 0.58;
-        const rows = await this.prisma.$queryRaw<TrgmAliasRow[]>(Prisma.sql`
+        // 0.60 catches short surname typos like "орвел" vs "орвелл" (trgm=0.625) while JS verification prevents noise
+        const minSqlThreshold = span.remainingTitle.length === 0 ? 0.6 : 0.58;
+        const minVerifyThreshold =
+          span.remainingTitle.length === 0 ? 0.72 : 0.58;
+
+        const rows = await this.prisma.$queryRaw<
+          Array<TrgmAliasRow & { authorId?: number }>
+        >(Prisma.sql`
           SELECT
+            a."id" AS "authorId",
             aa."alias",
             aa."normalizedName",
             aa."phoneticKey",
@@ -473,25 +582,51 @@ export class AuthorCatalogService {
             ) AS sim
           FROM "AuthorAlias" aa
           INNER JOIN "Author" a ON a."id" = aa."authorId"
-          WHERE similarity(aa."normalizedName", ${span.normalized}) >= ${minThreshold}
-             OR similarity(aa."phoneticKey", ${span.phoneticKey}) >= ${minThreshold}
+          WHERE similarity(aa."normalizedName", ${span.normalized}) >= ${minSqlThreshold}
+             OR similarity(aa."phoneticKey", ${span.phoneticKey}) >= ${minSqlThreshold}
+          UNION ALL
+          SELECT
+            a."id" AS "authorId",
+            a."canonicalName" AS "alias",
+            a."normalizedName",
+            a."phoneticKey",
+            a."canonicalName",
+            GREATEST(
+              similarity(a."normalizedName", ${span.normalized}),
+              similarity(a."phoneticKey", ${span.phoneticKey})
+            ) AS sim
+          FROM "Author" a
+          WHERE similarity(a."normalizedName", ${span.normalized}) >= ${minSqlThreshold}
+             OR similarity(a."phoneticKey", ${span.phoneticKey}) >= ${minSqlThreshold}
           ORDER BY sim DESC
-          LIMIT 3
+          LIMIT 5
         `);
 
         if (Array.isArray(rows) && rows.length > 0) {
-          const best = rows[0];
-          const verifiedSim = Math.max(
-            Number(best.sim) || 0,
-            phoneticSimilarity(span.phrase, best.alias),
-          );
-          if (verifiedSim >= minThreshold && best.canonicalName) {
-            return {
-              author: best.canonicalName,
-              matchedAlias: best.alias,
-              title: span.remainingTitle,
-              isAuthorOnly: span.remainingTitle.length === 0,
-            };
+          for (const candidate of rows) {
+            if (!candidate.canonicalName) continue;
+            const wholeTokenMatch = this.matchAuthorByWholeToken(
+              span,
+              candidate.normalizedName ||
+                normalizeAuthorText(candidate.canonicalName),
+              candidate.phoneticKey || toPhoneticKey(candidate.canonicalName),
+            );
+            const verifiedSim = Math.max(
+              Number(candidate.sim) || 0,
+              phoneticSimilarity(span.phrase, candidate.alias),
+            );
+            if (wholeTokenMatch || verifiedSim >= minVerifyThreshold) {
+              return {
+                authorId:
+                  typeof candidate.authorId === 'number'
+                    ? candidate.authorId
+                    : undefined,
+                author: candidate.canonicalName,
+                matchedAlias: candidate.alias,
+                title: span.remainingTitle,
+                isAuthorOnly: span.remainingTitle.length === 0,
+              };
+            }
           }
         }
       } catch (error) {

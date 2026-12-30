@@ -42,12 +42,24 @@ import stringSimilarity from 'string-similarity-js';
 import { YAKABOO_AUTHOR_SIMILARITY_THRESHOLD } from './constants/fuzzy-thresholds';
 import { StoreCircuitBreakerService } from './resilience/circuit-breaker.service';
 import { CatalogCacheService } from './catalog/catalog-cache.service';
-import { AuthorCatalogService } from './catalog/author-catalog.service';
+import {
+  AuthorCatalogService,
+  normalizeAuthorText,
+} from './catalog/author-catalog.service';
 import { SearchSynonymsService } from './catalog/search-synonyms.service';
 import { QueryNormalizer } from './utils/query-normalizer';
 import { matchBooksPhonetically } from './utils/phonetic-matching.util';
-import { toPhoneticKey } from './utils/phonetic.util';
+import {
+  extractCanonicalQuerySpan,
+  phoneticSimilarity,
+  toPhoneticKey,
+} from './utils/phonetic.util';
 import { normalizeIsbn } from './utils/isbn.util';
+import {
+  applyMerchRankingPenalty,
+  isMerchTitle,
+  queryExplicitlyRequestsMerch,
+} from './utils/merch-penalty.util';
 
 export interface SearchDebugStoreTrace {
   store_name: string;
@@ -397,46 +409,171 @@ export class BooksService {
   }
 
   /**
-   * Runs existing fuzzyMatching first (preserving all core relevance scoring),
-   * and only falls back to additive phonetic matching when same-script matching yields 0 results.
+   * Checks whether a bookstore offer's author matches a resolved canonical author
+   * (handles apostrophes, surname-only / abbreviated formats like "Жадан С.",
+   * and cross-script phonetic equivalents like "Джордж Орвелл" <-> "George Orwell").
+   */
+  private matchesCanonicalAuthor(
+    bookAuthor: string | null | undefined,
+    canonicalAuthor: string,
+    matchedAlias?: string,
+  ): boolean {
+    if (!bookAuthor || !bookAuthor.trim()) {
+      return false;
+    }
+
+    const canonicalNorm = normalizeAuthorText(canonicalAuthor);
+    const bookNorm = normalizeAuthorText(bookAuthor);
+    if (!canonicalNorm || !bookNorm) {
+      return false;
+    }
+
+    if (
+      bookNorm === canonicalNorm ||
+      stringSimilarity(canonicalNorm, bookNorm) >= 0.45 ||
+      phoneticSimilarity(canonicalAuthor, bookAuthor) >= 0.55
+    ) {
+      return true;
+    }
+
+    const bookNormTokens = bookNorm.split(/\s+/).filter(Boolean);
+    const bookPhonTokens = toPhoneticKey(bookAuthor)
+      .split(/\s+/)
+      .filter(Boolean);
+
+    const canonicalNormTokens = canonicalNorm
+      .split(/\s+/)
+      .filter((t) => t.length >= 4);
+    // Prioritize surname token (last significant token) plus matchedAlias tokens
+    const targetTokens = new Set<string>();
+    if (canonicalNormTokens.length >= 2) {
+      targetTokens.add(canonicalNormTokens[canonicalNormTokens.length - 1]);
+    } else {
+      for (const token of canonicalNormTokens) {
+        targetTokens.add(token);
+      }
+    }
+    if (matchedAlias) {
+      for (const token of normalizeAuthorText(matchedAlias)
+        .split(/\s+/)
+        .filter((t) => t.length >= 4)) {
+        targetTokens.add(token);
+      }
+    }
+
+    for (const target of targetTokens) {
+      if (bookNormTokens.includes(target)) {
+        return true;
+      }
+      const targetPhon = toPhoneticKey(target);
+      if (!targetPhon || targetPhon.length < 3) continue;
+      if (
+        bookPhonTokens.some(
+          (bt) =>
+            bt === targetPhon ||
+            (bt.length >= 4 && phoneticSimilarity(targetPhon, bt) >= 0.78),
+        )
+      ) {
+        return true;
+      }
+    }
+
+    return false;
+  }
+
+  /**
+   * Discovers a canonical spelling (e.g., "Intermezzo" for "інтермецо" or "Гаррі Поттер" for "гарі потер")
+   * from candidate books when the canonical spelling differs from the user's raw/normalized query.
+   */
+  private discoverCanonicalQueryFromResults(
+    query: string,
+    booksByStore: IBookInfo[][],
+  ): string | null {
+    const literalQuery = normalizeAuthorText(query);
+    if (!literalQuery) return null;
+
+    const flat = booksByStore.flat().filter((b) => Boolean(b?.title));
+    if (flat.length === 0) return null;
+
+    // Prefer non-merch book titles when extracting canonical spelling
+    const ordered = [
+      ...flat.filter((b) => !isMerchTitle(b.title)),
+      ...flat.filter((b) => isMerchTitle(b.title)),
+    ];
+
+    for (const book of ordered) {
+      const span = extractCanonicalQuerySpan(query, book.title);
+      if (span && normalizeAuthorText(span) !== literalQuery) {
+        return span;
+      }
+    }
+
+    return null;
+  }
+
+  /**
+   * Runs existing fuzzyMatching AND phonetic matching additively across both queryTitle
+   * and alternateTitle so cross-script/transliterated offers (e.g., Cyrillic "інтермецо"
+   * vs Latin "Intermezzo") and series/typo matches are never dropped when a single
+   * same-script offer matches. Deprioritizes non-book merch unless explicitly requested.
    */
   private matchBooksWithPhoneticFallback(
     queryTitle: string,
     booksByStore: IBookInfo[][],
     author?: string,
     alternateTitle?: string,
+    rawUserQuery?: string,
   ): IBookInfo[] {
-    let matched = fuzzyMatching(
-      queryTitle,
-      booksByStore as unknown as IBookInfo[],
-      author,
+    const mergedByKey = new Map<string, IBookInfo>();
+
+    const collect = (list: IBookInfo[]) => {
+      for (const book of list) {
+        if (!book?.link || !book?.title) continue;
+        const key =
+          this.canonicalizeOfferUrl(book.link) ||
+          book.link.trim().toLowerCase();
+        const existing = mergedByKey.get(key);
+        if (!existing) {
+          mergedByKey.set(key, book);
+          continue;
+        }
+        const existingSim = existing._titleSimilarity ?? 0;
+        const incomingSim = book._titleSimilarity ?? 0;
+        const shouldReplace =
+          incomingSim > existingSim ||
+          (incomingSim === existingSim &&
+            !book.isCachedPrice &&
+            Boolean(existing.isCachedPrice));
+        if (shouldReplace) {
+          mergedByKey.set(key, book);
+        }
+      }
+    };
+
+    collect(
+      fuzzyMatching(queryTitle, booksByStore as unknown as IBookInfo[], author),
     );
 
-    if (
-      matched.length === 0 &&
-      alternateTitle &&
-      alternateTitle !== queryTitle
-    ) {
-      matched = fuzzyMatching(
-        alternateTitle,
-        booksByStore as unknown as IBookInfo[],
-        author,
+    if (alternateTitle && alternateTitle !== queryTitle) {
+      collect(
+        fuzzyMatching(
+          alternateTitle,
+          booksByStore as unknown as IBookInfo[],
+          author,
+        ),
       );
     }
 
-    if (matched.length === 0) {
-      matched = matchBooksPhonetically(queryTitle, booksByStore, author);
+    collect(matchBooksPhonetically(queryTitle, booksByStore, author));
+
+    if (alternateTitle && alternateTitle !== queryTitle) {
+      collect(matchBooksPhonetically(alternateTitle, booksByStore, author));
     }
 
-    if (
-      matched.length === 0 &&
-      alternateTitle &&
-      alternateTitle !== queryTitle
-    ) {
-      matched = matchBooksPhonetically(alternateTitle, booksByStore, author);
-    }
-
-    return matched;
+    return applyMerchRankingPenalty(
+      Array.from(mergedByKey.values()),
+      rawUserQuery || queryTitle,
+    );
   }
 
   private async saveBooks(
@@ -715,7 +852,10 @@ export class BooksService {
 
     // 2. Direct ISBN Search Pipeline (Local DB & ISBN cache FIRST -> multi-store fan-out by ISBN + title/author)
     if (probablyIsbn && detectedIsbn) {
-      const localIsbn = await this.catalogCache.findBooksByIsbn(detectedIsbn);
+      const localIsbn =
+        typeof this.catalogCache.findBooksByIsbn === 'function'
+          ? await this.catalogCache.findBooksByIsbn(detectedIsbn)
+          : { fresh: [], all: [] };
       const resolvedFromLocalDb = localIsbn.all.length > 0;
       let resolvedTitle = localIsbn.resolvedTitle;
       let resolvedAuthor = localIsbn.resolvedAuthor;
@@ -1099,186 +1239,336 @@ export class BooksService {
       return { results: result, normalizedQuery: formattedQuery };
     }
 
-    // 3. Local Author Resolution BEFORE external calls (Task 3)
+    // 3. Local Author Resolution BEFORE external calls
     const localAuthor = this.authorCatalog
       ? await this.authorCatalog.resolveAuthorFromQuery(formattedQuery)
       : null;
 
-    const effectiveTitleQuery = localAuthor?.title || formattedQuery;
-    const effectiveAuthor = localAuthor?.author;
-
-    // 4. Fresh Catalog Cache Hit (exact + phonetic + pg_trgm)
-    const freshCatalogBooks =
-      await this.catalogCache.findFreshBooks(effectiveTitleQuery);
-    if (freshCatalogBooks.length > 0) {
-      const matchedCatalog = this.matchBooksWithPhoneticFallback(
-        effectiveTitleQuery,
-        [freshCatalogBooks],
-        effectiveAuthor,
+    // 3b. Dedicated Author-Only Search Path (skip title-cache and title-similarity filtering!)
+    if (localAuthor?.isAuthorOnly) {
+      const authorDbBooks = await this.catalogCache.findBooksByAuthor(
+        localAuthor.author,
+        localAuthor.authorId,
+      );
+      const freshAuthorDbBooks = authorDbBooks.filter((b) => !b.isCachedPrice);
+      const freshAuthorStores = new Set(
+        freshAuthorDbBooks
+          .map((b) => (b.store || '').trim().toLowerCase())
+          .filter(Boolean),
       );
 
-      const catalogGrouped = resolveAndGroupBooks(matchedCatalog);
-      if (catalogGrouped.length > 0) {
-        this.logger.log(
-          `[CATALOG CACHE HIT] Serving ${matchedCatalog.length} fresh catalog matches for "${formattedQuery}"`,
-        );
-        try {
-          await this.redisService.set(
-            cacheKey,
-            JSON.stringify(catalogGrouped),
-            CACHE_TTL,
-          );
-          await this.handleSearchLog(
-            catalogGrouped,
-            telegramId,
-            formattedQuery,
-            matchedCatalog,
-            undefined,
-            true,
-            skipAnalytics,
-          );
-        } catch (error) {
-          this.logger.error(
-            `Failed to log catalog cache hit: ${error instanceof Error ? error.message : String(error)}.`,
-            error,
-          );
-        }
-        return { results: catalogGrouped, normalizedQuery: formattedQuery };
-      }
-    }
+      let liveAuthorResults: IBookInfo[] = [];
+      const needsLiveFanOut =
+        freshAuthorDbBooks.length < 3 || freshAuthorStores.size < 2;
 
-    // 5. Local DB metadata resolution (resolves local ISBN or canonical cross-script title like "Intermezzo")
-    const localMeta = await this.catalogCache.findLocalMatchMetadata(
-      effectiveTitleQuery,
-      effectiveAuthor,
-    );
-
-    this.logger.log(
-      `[CACHE MISS] Key: ${cacheKey}. LocalAuthor=${effectiveAuthor ?? 'none'}, LocalIsbn=${localMeta.isbn ?? 'none'}. Running parallel query across ${this.apiCalls.length} bookstores.`,
-    );
-
-    // 6. Branch A: Local Author resolved (decoupled from Yakaboo!)
-    if (localAuthor) {
-      if (localAuthor.isAuthorOnly) {
-        const [authorDbBooks, authorStoreSummary] = await Promise.all([
-          this.catalogCache.findBooksByAuthor(localAuthor.author),
-          callMultipleAPIsWithMeta(
-            localAuthor.author,
-            this.apiCalls,
-            API_TIMEOUT,
-            this.circuitBreaker,
-          ),
-        ]);
-
-        const mergedAuthorByStore = this.mergeWithCachedFallback(
-          authorStoreSummary.resultsByStore,
-          authorDbBooks,
-        );
-        const authorBooks = uniqifyBooks(
-          mergedAuthorByStore.flat().filter((book) => {
-            if (!book.author) return false;
-            return (
-              stringSimilarity(
-                localAuthor.author.toLowerCase(),
-                book.author.toLowerCase(),
-              ) > 0.45 ||
-              matchBooksPhonetically(localAuthor.author, [
-                { ...book, title: book.author },
-              ]).length > 0
-            );
-          }),
-        );
-
-        if (authorBooks.length > 0) {
-          await this.saveBooks(authorBooks, queryId, cacheKey, formattedQuery);
-          const result = resolveAndGroupBooks(authorBooks);
-          try {
-            await this.handleSearchLog(
-              result,
-              telegramId,
-              formattedQuery,
-              authorBooks,
-              undefined,
-              false,
-              skipAnalytics,
-            );
-          } catch (error) {
-            this.logger.error(
-              `Failed to log search: ${error instanceof Error ? error.message : String(error)}.`,
-              error,
-            );
-          }
-          return { results: result, normalizedQuery: formattedQuery };
-        }
-      } else {
-        // Author + Title split locally (e.g., "коцюбинський інтермецо" -> author + "інтермецо")
-        const storeSearchQuery =
-          localMeta.title || localMeta.isbn || localAuthor.title;
-
-        const storeSummary = await callMultipleAPIsWithMeta(
-          storeSearchQuery,
+      if (needsLiveFanOut) {
+        const authorStoreSummary = await callMultipleAPIsWithMeta(
+          localAuthor.author,
           this.apiCalls,
           API_TIMEOUT,
           this.circuitBreaker,
         );
 
-        const staleForFailed = await this.catalogCache.findFallbackForStores(
-          localAuthor.title,
-          storeSummary.failedStores,
-          localMeta.isbn,
-        );
-        const mergedWithLocal = this.mergeWithCachedFallback(
-          this.mergeWithCachedFallback(
-            storeSummary.resultsByStore,
-            staleForFailed,
-          ),
-          localMeta.books,
-        );
+        liveAuthorResults = authorStoreSummary.resultsByStore
+          .flat()
+          .filter((book) =>
+            this.matchesCanonicalAuthor(
+              book.author,
+              localAuthor.author,
+              localAuthor.matchedAlias,
+            ),
+          );
+      }
 
-        const matchedBooks = this.matchBooksWithPhoneticFallback(
-          localAuthor.title,
-          mergedWithLocal,
-          localAuthor.author,
-          localMeta.title,
-        );
+      const dedupedAuthorMap = new Map<string, IBookInfo>();
+      const addAuthorOffer = (book: IBookInfo) => {
+        if (!book?.link || !book?.title) return;
+        const key =
+          this.canonicalizeOfferUrl(book.link) ||
+          book.link.trim().toLowerCase();
+        const existing = dedupedAuthorMap.get(key);
+        if (!existing || (!book.isCachedPrice && existing.isCachedPrice)) {
+          dedupedAuthorMap.set(key, book);
+        }
+      };
 
-        if (matchedBooks.length > 0) {
+      // Live offers first, then local DB books (linked via BookAuthor / author field)
+      for (const book of liveAuthorResults) {
+        addAuthorOffer(book);
+      }
+      for (const book of authorDbBooks) {
+        addAuthorOffer(book);
+      }
+
+      const allowMerch = queryExplicitlyRequestsMerch(formattedQuery);
+      const scoredAuthorBooks = applyMerchRankingPenalty(
+        Array.from(dedupedAuthorMap.values()).map((book) => ({
+          ...book,
+          _titleSimilarity:
+            !allowMerch && isMerchTitle(book.title) ? 0.4 : 0.85,
+        })),
+        formattedQuery,
+      );
+
+      if (scoredAuthorBooks.length > 0) {
+        if (liveAuthorResults.length > 0) {
           await this.saveBooks(
-            matchedBooks,
+            scoredAuthorBooks,
             queryId,
             cacheKey,
-            localMeta.title || formattedQuery,
-            localMeta.isbn,
+            localAuthor.author,
           );
-          const endTime = Date.now();
-          this.logger.log(
-            `Time taken (local author): ${endTime - startTime}ms`,
-          );
-          const result = resolveAndGroupBooks(matchedBooks);
-
+        }
+        const result = resolveAndGroupBooks(scoredAuthorBooks);
+        if (liveAuthorResults.length === 0 && result.length > 0) {
           try {
-            await this.handleSearchLog(
-              result,
-              telegramId,
-              formattedQuery,
-              matchedBooks,
-              undefined,
-              false,
-              skipAnalytics,
+            await this.redisService.set(
+              cacheKey,
+              JSON.stringify(result),
+              CACHE_TTL,
             );
           } catch (error) {
-            this.logger.error(
-              `Failed to log search: ${error instanceof Error ? error.message : String(error)}.`,
-              error,
+            this.logger.warn(
+              `Failed to cache author search result in Redis: ${error instanceof Error ? error.message : String(error)}`,
             );
           }
-          return { results: result, normalizedQuery: formattedQuery };
+        }
+        try {
+          await this.handleSearchLog(
+            result,
+            telegramId,
+            formattedQuery,
+            scoredAuthorBooks,
+            undefined,
+            liveAuthorResults.length === 0,
+            skipAnalytics,
+          );
+        } catch (error) {
+          this.logger.error(
+            `Failed to log search: ${error instanceof Error ? error.message : String(error)}.`,
+            error,
+          );
+        }
+        return { results: result, normalizedQuery: formattedQuery };
+      }
+    }
+
+    const effectiveTitleQuery = localAuthor?.title || formattedQuery;
+    const effectiveAuthor = localAuthor?.author;
+
+    // 4. Fresh Catalog Cache Hit (exact + phonetic + pg_trgm)
+    //    Only short-circuit immediately on an exact same-script non-merch cache hit;
+    //    for transliterated/misspelled queries (e.g. "інтермецо" -> "Intermezzo", "гарі потер" -> "Гаррі Поттер")
+    //    or merch-only hits, carry the fresh offers forward and fan out to remaining bookstores.
+    const freshCatalogBooks =
+      await this.catalogCache.findFreshBooks(effectiveTitleQuery);
+    let freshCarryoverBooks: IBookInfo[] = [];
+
+    if (freshCatalogBooks.length > 0) {
+      const matchedCatalog = this.matchBooksWithPhoneticFallback(
+        effectiveTitleQuery,
+        [freshCatalogBooks],
+        effectiveAuthor,
+        undefined,
+        formattedQuery,
+      );
+
+      if (matchedCatalog.length > 0) {
+        const allowMerchQuery = queryExplicitlyRequestsMerch(formattedQuery);
+        const hasNonMerchFresh = matchedCatalog.some(
+          (book) => !isMerchTitle(book.title),
+        );
+        const canonicalFromFresh = this.discoverCanonicalQueryFromResults(
+          effectiveTitleQuery,
+          [matchedCatalog],
+        );
+
+        const canServeFromCacheOnly =
+          !canonicalFromFresh && (hasNonMerchFresh || allowMerchQuery);
+
+        if (canServeFromCacheOnly) {
+          const catalogGrouped = resolveAndGroupBooks(matchedCatalog);
+          if (catalogGrouped.length > 0) {
+            this.logger.log(
+              `[CATALOG CACHE HIT] Serving ${matchedCatalog.length} fresh catalog matches for "${formattedQuery}"`,
+            );
+            try {
+              await this.redisService.set(
+                cacheKey,
+                JSON.stringify(catalogGrouped),
+                CACHE_TTL,
+              );
+              await this.handleSearchLog(
+                catalogGrouped,
+                telegramId,
+                formattedQuery,
+                matchedCatalog,
+                undefined,
+                true,
+                skipAnalytics,
+              );
+            } catch (error) {
+              this.logger.error(
+                `Failed to log catalog cache hit: ${error instanceof Error ? error.message : String(error)}.`,
+                error,
+              );
+            }
+            return { results: catalogGrouped, normalizedQuery: formattedQuery };
+          }
+        } else {
+          freshCarryoverBooks = matchedCatalog;
         }
       }
     }
 
-    // 7. Branch B: Standard / Local-ISBN-assisted bookstore search
-    const primaryQuery = localMeta.title || formattedQuery;
+    // 5. Local DB metadata resolution (resolves local ISBN or canonical cross-script/corrected spelling)
+    const localMeta =
+      typeof this.catalogCache.findLocalMatchMetadata === 'function'
+        ? await this.catalogCache.findLocalMatchMetadata(
+            effectiveTitleQuery,
+            effectiveAuthor,
+          )
+        : { books: [] };
+
+    const discoveredFromFresh = this.discoverCanonicalQueryFromResults(
+      effectiveTitleQuery,
+      [freshCarryoverBooks],
+    );
+
+    this.logger.log(
+      `[CACHE MISS] Key: ${cacheKey}. LocalAuthor=${effectiveAuthor ?? 'none'}, LocalIsbn=${localMeta.isbn ?? 'none'}, CanonicalQuery=${localMeta.correctedQuery ?? discoveredFromFresh ?? 'none'}. Running parallel query across ${this.apiCalls.length} bookstores.`,
+    );
+
+    // 6. Branch A: Local Author + Title split locally (e.g., "коцюбинський інтермецо" -> author + "інтермецо")
+    if (localAuthor && !localAuthor.isAuthorOnly) {
+      let canonicalTitleQuery =
+        localMeta.correctedQuery ||
+        localMeta.title ||
+        discoveredFromFresh ||
+        undefined;
+      const storeSearchQuery =
+        canonicalTitleQuery || localMeta.isbn || localAuthor.title;
+
+      // Skip re-querying stores that already have a fresh non-merch cached offer
+      const storesToQuery = this.apiCalls.filter(
+        (call) =>
+          !freshCarryoverBooks.some(
+            (book) =>
+              !book.isCachedPrice &&
+              !isMerchTitle(book.title) &&
+              this.matchesStoreName(book.store, call.name),
+          ),
+      );
+
+      const storeSummary =
+        storesToQuery.length > 0
+          ? await callMultipleAPIsWithMeta(
+              storeSearchQuery,
+              storesToQuery,
+              API_TIMEOUT,
+              this.circuitBreaker,
+            )
+          : {
+              resultsByStore: [] as IBookInfo[][],
+              outcomes: [],
+              failedStores: [] as string[],
+              healthyStoreCount: 0,
+              allStoresFailed: false,
+            };
+
+      const liveBuckets: IBookInfo[][] = [...storeSummary.resultsByStore];
+
+      // If we queried with raw Cyrillic (e.g. "інтермецо") and discovered a canonical Latin title
+      // (e.g. "Intermezzo") from one store, automatically retry stores that returned 0 results!
+      if (!canonicalTitleQuery) {
+        const discoveredLiveCanonical = this.discoverCanonicalQueryFromResults(
+          localAuthor.title,
+          liveBuckets,
+        );
+        if (discoveredLiveCanonical) {
+          canonicalTitleQuery = discoveredLiveCanonical;
+          const zeroResultStoreNames = new Set(
+            storeSummary.outcomes
+              .filter((o) => o.ok && o.books.length === 0)
+              .map((o) => o.name),
+          );
+          const retryStores = storesToQuery.filter((call) =>
+            zeroResultStoreNames.has(call.name),
+          );
+          if (retryStores.length > 0) {
+            const retrySummary = await callMultipleAPIsWithMeta(
+              discoveredLiveCanonical,
+              retryStores,
+              API_TIMEOUT,
+              this.circuitBreaker,
+            );
+            liveBuckets.push(...retrySummary.resultsByStore);
+          }
+        }
+      }
+
+      const staleForFailed = await this.catalogCache.findFallbackForStores(
+        localAuthor.title,
+        storeSummary.failedStores,
+        localMeta.isbn,
+      );
+      const mergedWithLocal = this.mergeWithCachedFallback(
+        this.mergeWithCachedFallback(
+          this.mergeWithCachedFallback(liveBuckets, freshCarryoverBooks),
+          staleForFailed,
+        ),
+        localMeta.books,
+      );
+
+      const matchedBooks = this.matchBooksWithPhoneticFallback(
+        localAuthor.title,
+        mergedWithLocal,
+        localAuthor.author,
+        canonicalTitleQuery || localMeta.title,
+        formattedQuery,
+      );
+
+      if (matchedBooks.length > 0) {
+        await this.saveBooks(
+          matchedBooks,
+          queryId,
+          cacheKey,
+          canonicalTitleQuery || localMeta.title || formattedQuery,
+          localMeta.isbn,
+        );
+        const endTime = Date.now();
+        this.logger.log(`Time taken (local author): ${endTime - startTime}ms`);
+        const result = resolveAndGroupBooks(matchedBooks);
+
+        try {
+          await this.handleSearchLog(
+            result,
+            telegramId,
+            formattedQuery,
+            matchedBooks,
+            undefined,
+            false,
+            skipAnalytics,
+          );
+        } catch (error) {
+          this.logger.error(
+            `Failed to log search: ${error instanceof Error ? error.message : String(error)}.`,
+            error,
+          );
+        }
+        return { results: result, normalizedQuery: formattedQuery };
+      }
+    }
+
+    // 7. Branch B: Standard / Canonical-Corrected / Local-ISBN-assisted bookstore search
+    let resolvedCanonicalQuery =
+      localMeta.correctedQuery ||
+      discoveredFromFresh ||
+      (localMeta.title &&
+      phoneticSimilarity(formattedQuery, localMeta.title) >= 0.85
+        ? localMeta.title
+        : undefined);
+    const primaryQuery = resolvedCanonicalQuery || formattedQuery;
 
     const primarySearches: Array<ReturnType<typeof callMultipleAPIsWithMeta>> =
       [
@@ -1290,7 +1580,13 @@ export class BooksService {
         ),
       ];
 
-    if (localMeta.isbn) {
+    // Only fan out by a single book's ISBN when the query targets a specific book (not a broad series like "Гаррі Поттер")
+    const isSpecificBookMatch =
+      Boolean(localMeta.isbn) &&
+      Boolean(localMeta.title) &&
+      phoneticSimilarity(primaryQuery, localMeta.title ?? '') >= 0.85;
+
+    if (isSpecificBookMatch && localMeta.isbn) {
       primarySearches.push(
         callMultipleAPIsWithMeta(
           localMeta.isbn,
@@ -1307,21 +1603,63 @@ export class BooksService {
       (s) => s.resultsByStore,
     );
 
+    // If raw/misspelled query yielded a canonical spelling from partial store results (e.g., "гарі потер" -> "Гаррі Поттер"
+    // or "інтермецо" -> "Intermezzo"), retry stores that returned 0 results or only merch!
+    if (!resolvedCanonicalQuery) {
+      const discoveredFromLive = this.discoverCanonicalQueryFromResults(
+        formattedQuery,
+        combinedLiveByStore,
+      );
+      if (discoveredFromLive) {
+        resolvedCanonicalQuery = discoveredFromLive;
+        const allowMerchQuery = queryExplicitlyRequestsMerch(formattedQuery);
+        const retryStoreNames = new Set(
+          multiApiSummary.outcomes
+            .filter(
+              (o) =>
+                o.ok &&
+                (o.books.length === 0 ||
+                  (!allowMerchQuery &&
+                    o.books.every((b) => isMerchTitle(b.title)))),
+            )
+            .map((o) => o.name),
+        );
+        const retryStores = this.apiCalls.filter((c) =>
+          retryStoreNames.has(c.name),
+        );
+        if (retryStores.length > 0) {
+          const retrySummary = await callMultipleAPIsWithMeta(
+            discoveredFromLive,
+            retryStores,
+            API_TIMEOUT,
+            this.circuitBreaker,
+          );
+          combinedLiveByStore.push(...retrySummary.resultsByStore);
+        }
+      }
+    }
+
     const staleForFailedStores = await this.catalogCache.findFallbackForStores(
-      formattedQuery,
+      resolvedCanonicalQuery || formattedQuery,
       multiApiSummary.failedStores,
-      localMeta.isbn,
+      isSpecificBookMatch ? localMeta.isbn : undefined,
     );
     const mergedResultsByStore = this.mergeWithCachedFallback(
-      this.mergeWithCachedFallback(combinedLiveByStore, staleForFailedStores),
+      this.mergeWithCachedFallback(
+        this.mergeWithCachedFallback(combinedLiveByStore, freshCarryoverBooks),
+        staleForFailedStores,
+      ),
       localMeta.books,
     );
 
     let fuzzyBooks = this.matchBooksWithPhoneticFallback(
-      formattedQuery,
+      resolvedCanonicalQuery || formattedQuery,
       mergedResultsByStore,
       undefined,
-      localMeta.title,
+      resolvedCanonicalQuery && resolvedCanonicalQuery !== formattedQuery
+        ? formattedQuery
+        : localMeta.title,
+      formattedQuery,
     );
 
     // 8. Secondary Fallback: Yakaboo author lookup ONLY when local author catalog missed AND direct search returned 0 results
@@ -1334,7 +1672,8 @@ export class BooksService {
         const highAuthorSimilarityBooks = yakabooAuthorOutcome.books.filter(
           (book) =>
             stringSimilarity(formattedQuery, book?.author || '') >
-            YAKABOO_AUTHOR_SIMILARITY_THRESHOLD,
+              YAKABOO_AUTHOR_SIMILARITY_THRESHOLD ||
+            this.matchesCanonicalAuthor(book?.author, formattedQuery),
         );
 
         if (highAuthorSimilarityBooks.length > 0) {
@@ -1344,8 +1683,12 @@ export class BooksService {
           );
 
           if (authorsBooks && authorsBooks.length > 0) {
-            await this.saveBooks(
+            const rankedAuthorsBooks = applyMerchRankingPenalty(
               authorsBooks,
+              formattedQuery,
+            );
+            await this.saveBooks(
+              rankedAuthorsBooks,
               queryId,
               cacheKey,
               formattedQuery,
@@ -1354,14 +1697,14 @@ export class BooksService {
             this.logger.log(
               `Time taken (yakaboo author fallback): ${endTime - startTime}ms`,
             );
-            const result = resolveAndGroupBooks(authorsBooks);
+            const result = resolveAndGroupBooks(rankedAuthorsBooks);
 
             try {
               await this.handleSearchLog(
                 result,
                 telegramId,
                 formattedQuery,
-                authorsBooks,
+                rankedAuthorsBooks,
                 undefined,
                 false,
                 skipAnalytics,
@@ -1381,18 +1724,21 @@ export class BooksService {
     // 9. Stale catalog fallback when live search returned 0 matches
     if (fuzzyBooks.length === 0) {
       const staleAny = await this.catalogCache.findAnyCachedBooks(
-        formattedQuery,
+        resolvedCanonicalQuery || formattedQuery,
         localMeta.isbn,
       );
       if (staleAny.length > 0) {
         const matchedStale = this.matchBooksWithPhoneticFallback(
-          formattedQuery,
+          resolvedCanonicalQuery || formattedQuery,
           [staleAny],
           undefined,
           localMeta.title,
+          formattedQuery,
         );
         fuzzyBooks =
-          matchedStale.length > 0 ? matchedStale : uniqifyBooks(staleAny);
+          matchedStale.length > 0
+            ? matchedStale
+            : applyMerchRankingPenalty(uniqifyBooks(staleAny), formattedQuery);
       }
     }
 
