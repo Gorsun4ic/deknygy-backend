@@ -552,12 +552,12 @@ export class AdminCatalogService {
   private buildAuthorDirectoryOrderBy(sort: AuthorDirectorySort): Prisma.Sql {
     switch (sort) {
       case 'name':
-        return Prisma.sql`ORDER BY LOWER(a."canonicalName") ASC, a."id" ASC`;
+        return Prisma.sql`ORDER BY a."normalizedName" ASC, a."id" ASC`;
       case 'created_at':
         return Prisma.sql`ORDER BY a."createdAt" DESC, a."id" DESC`;
       case 'books_count':
       default:
-        return Prisma.sql`ORDER BY COUNT(ba."bookId") DESC, LOWER(a."canonicalName") ASC, a."id" ASC`;
+        return Prisma.sql`ORDER BY COUNT(ba."bookId") DESC, a."normalizedName" ASC, a."id" ASC`;
     }
   }
 
@@ -732,7 +732,7 @@ export class AdminCatalogService {
 
       const qOrClauses: Prisma.Sql[] = [
         Prisma.sql`b."title" ILIKE ${likePattern} ESCAPE '\\'`,
-        Prisma.sql`(b."normalizedTitle" IS NOT NULL AND b."normalizedTitle" ILIKE ${normLikePattern} ESCAPE '\\')`,
+        Prisma.sql`(b."normalizedTitle" IS NOT NULL AND (b."normalizedTitle" LIKE ${normLikePattern} ESCAPE '\\' OR b."normalizedTitle" ILIKE ${normLikePattern} ESCAPE '\\'))`,
         Prisma.sql`(b."author" IS NOT NULL AND b."author" ILIKE ${likePattern} ESCAPE '\\')`,
         Prisma.sql`EXISTS (
           SELECT 1
@@ -742,8 +742,10 @@ export class AdminCatalogService {
           WHERE ba."bookId" = b."id"
             AND (
               a."canonicalName" ILIKE ${likePattern} ESCAPE '\\'
+              OR a."normalizedName" LIKE ${normLikePattern} ESCAPE '\\'
               OR a."normalizedName" ILIKE ${normLikePattern} ESCAPE '\\'
               OR aa."alias" ILIKE ${likePattern} ESCAPE '\\'
+              OR aa."normalizedName" LIKE ${normLikePattern} ESCAPE '\\'
               OR aa."normalizedName" ILIKE ${normLikePattern} ESCAPE '\\'
             )
         )`,
@@ -751,7 +753,7 @@ export class AdminCatalogService {
 
       if (phonLikePattern) {
         qOrClauses.push(
-          Prisma.sql`(b."phoneticTitle" IS NOT NULL AND b."phoneticTitle" ILIKE ${phonLikePattern} ESCAPE '\\')`,
+          Prisma.sql`(b."phoneticTitle" IS NOT NULL AND b."phoneticTitle" LIKE ${phonLikePattern} ESCAPE '\\')`,
         );
       }
 
@@ -885,6 +887,7 @@ export class AdminCatalogService {
 
     const orClauses: Prisma.Sql[] = [
       Prisma.sql`a."canonicalName" ILIKE ${likePattern} ESCAPE '\\'`,
+      Prisma.sql`a."normalizedName" LIKE ${normLikePattern} ESCAPE '\\'`,
       Prisma.sql`a."normalizedName" ILIKE ${normLikePattern} ESCAPE '\\'`,
       Prisma.sql`EXISTS (
         SELECT 1
@@ -892,8 +895,9 @@ export class AdminCatalogService {
         WHERE aa."authorId" = a."id"
           AND (
             aa."alias" ILIKE ${likePattern} ESCAPE '\\'
+            OR aa."normalizedName" LIKE ${normLikePattern} ESCAPE '\\'
             OR aa."normalizedName" ILIKE ${normLikePattern} ESCAPE '\\'
-            ${phonLikePattern ? Prisma.sql`OR aa."phoneticKey" ILIKE ${phonLikePattern} ESCAPE '\\'` : Prisma.empty}
+            ${phonLikePattern ? Prisma.sql`OR aa."phoneticKey" LIKE ${phonLikePattern} ESCAPE '\\'` : Prisma.empty}
             ${useTrgm && normalizedQ.length >= 3 ? Prisma.sql`OR similarity(aa."normalizedName", ${normalizedQ}) >= 0.35` : Prisma.empty}
             ${useTrgm && phoneticQ.length >= 3 ? Prisma.sql`OR similarity(aa."phoneticKey", ${phoneticQ}) >= 0.35` : Prisma.empty}
           )
@@ -902,7 +906,7 @@ export class AdminCatalogService {
 
     if (phonLikePattern) {
       orClauses.push(
-        Prisma.sql`a."phoneticKey" ILIKE ${phonLikePattern} ESCAPE '\\'`,
+        Prisma.sql`a."phoneticKey" LIKE ${phonLikePattern} ESCAPE '\\'`,
       );
     }
 
