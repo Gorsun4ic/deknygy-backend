@@ -17,10 +17,13 @@ import {
 } from './guards/admin-auth.guard';
 import {
   AdminAnalyticsService,
+  buildAllTimeMonthRange,
   buildAnalyticsWindow,
 } from './services/admin-analytics.service';
 import { AdminBroadcastService } from './services/admin-broadcast.service';
 import { AdminFeedbackService } from './services/admin-feedback.service';
+import { AdminTelegramService } from './services/admin-telegram.service';
+import { AdminUsersService } from './services/admin-users.service';
 import { KeyAuthGuard } from '../auth/key-auth.guard';
 import { BooksService } from '../books/books.service';
 import {
@@ -467,7 +470,163 @@ describe('Ops Admin REST API (/api/admin/*)', () => {
       const service = new AdminAnalyticsService({} as PrismaService);
       expect(service.parseRange(undefined)).toBe('daily');
       expect(service.parseRange('monthly')).toBe('monthly');
+      expect(service.parseRange('all_time')).toBe('all_time');
       expect(() => service.parseRange('weekly')).toThrow(BadRequestException);
+    });
+
+    it('computes all_time analytics spanning multi-year DB history with cumulative totals and feedbacks_count', async () => {
+      const fixedNow = new Date('2026-04-15T12:00:00.000Z');
+      expect(buildAllTimeMonthRange('2025-11', fixedNow)).toEqual([
+        '2025-11',
+        '2025-12',
+        '2026-01',
+        '2026-02',
+        '2026-03',
+        '2026-04',
+      ]);
+
+      const queryRaw = jest
+        .fn()
+        .mockResolvedValueOnce([
+          {
+            period: '2025-11',
+            total_searches: 20,
+            successful_searches: 18,
+            failed_searches: 2,
+            unique_searching_users: 10,
+            new_users_who_searched: 8,
+          },
+          {
+            period: '2026-04',
+            total_searches: 30,
+            successful_searches: 25,
+            failed_searches: 5,
+            unique_searching_users: 15,
+            new_users_who_searched: 5,
+          },
+        ])
+        .mockResolvedValueOnce([
+          { period: '2025-11', new_registered_users: 12 },
+          { period: '2026-04', new_registered_users: 8 },
+        ])
+        .mockResolvedValueOnce([
+          { unique_searching_users: 18, new_users_who_searched: 18 },
+        ]);
+
+      const feedbackCount = jest.fn().mockResolvedValue(14);
+      const mockPrisma = {
+        $queryRaw: queryRaw,
+        feedback: { count: feedbackCount },
+      } as unknown as PrismaService;
+
+      const service = new AdminAnalyticsService(mockPrisma);
+      const res = await service.getAnalytics('all_time', fixedNow);
+
+      expect(res.range).toBe('all_time');
+      expect(res.series).toHaveLength(6);
+      expect(res.series[0].period).toBe('2025-11');
+      expect(res.series[2]).toEqual({
+        period: '2026-01',
+        total_searches: 0,
+        successful_searches: 0,
+        failed_searches: 0,
+        unique_searching_users: 0,
+        new_registered_users: 0,
+        new_users_who_searched: 0,
+      });
+      expect(res.series[5].period).toBe('2026-04');
+      expect(res.totals).toEqual({
+        registered_users: 20,
+        new_registered_users: 20,
+        total_searches: 50,
+        successful_searches: 43,
+        failed_searches: 7,
+        unique_searching_users: 18,
+        new_users_who_searched: 18,
+        feedbacks_count: 14,
+      });
+    });
+
+    it('returns grouped failed/zero-result queries and validates days/limit', async () => {
+      const queryRaw = jest.fn().mockResolvedValue([
+        {
+          query: 'рідкісна книга',
+          count: 12,
+          last_seen_at: new Date('2026-04-14T10:00:00.000Z'),
+          failed_count: 0,
+          zero_results_count: 12,
+        },
+        {
+          query: 'timeout test',
+          count: 5,
+          last_seen_at: new Date('2026-04-13T08:30:00.000Z'),
+          failed_count: 4,
+          zero_results_count: 1,
+        },
+      ]);
+      const mockPrisma = { $queryRaw: queryRaw } as unknown as PrismaService;
+      const service = new AdminAnalyticsService(mockPrisma);
+
+      const params = service.parseFailedQueriesParams({
+        days: '30',
+        limit: '50',
+      });
+      const res = await service.getFailedQueries(
+        params,
+        new Date('2026-04-15T00:00:00.000Z'),
+      );
+
+      expect(res).toEqual([
+        {
+          query: 'рідкісна книга',
+          count: 12,
+          last_seen_at: '2026-04-14T10:00:00.000Z',
+          failure_type: 'zero_results',
+        },
+        {
+          query: 'timeout test',
+          count: 5,
+          last_seen_at: '2026-04-13T08:30:00.000Z',
+          failure_type: 'error',
+        },
+      ]);
+
+      expect(() => service.parseFailedQueriesParams({ days: '0' })).toThrow(
+        BadRequestException,
+      );
+      expect(() => service.parseFailedQueriesParams({ limit: '500' })).toThrow(
+        BadRequestException,
+      );
+    });
+
+    it('returns query-count distribution with zero_query_users and optional admin exclusion', async () => {
+      const queryRaw = jest.fn().mockResolvedValue([
+        { query_count: 0, user_count: 2429 },
+        { query_count: 2, user_count: 2013 },
+        { query_count: 1, user_count: 3743 },
+      ]);
+      const mockPrisma = { $queryRaw: queryRaw } as unknown as PrismaService;
+      const telegramService = new AdminTelegramService(
+        { post: jest.fn() } as unknown as HttpService,
+        createMockConfig({ ADMIN_CHAT_ID: '777001', ADMIN_IDS: '777002' }),
+      );
+      const service = new AdminAnalyticsService(mockPrisma, telegramService);
+
+      expect(service.parseExcludeAdmin(undefined)).toBe(false);
+      expect(service.parseExcludeAdmin('true')).toBe(true);
+      expect(() => service.parseExcludeAdmin('maybe')).toThrow(
+        BadRequestException,
+      );
+
+      const res = await service.getQueryDistribution(true);
+      expect(res).toEqual({
+        zero_query_users: 2429,
+        distribution: [
+          { query_count: 1, user_count: 3743 },
+          { query_count: 2, user_count: 2013 },
+        ],
+      });
+      expect(queryRaw).toHaveBeenCalledTimes(1);
     });
   });
 
@@ -528,6 +687,8 @@ describe('Ops Admin REST API (/api/admin/*)', () => {
             message: 'Great bot!',
             created_at: '2026-04-15T09:00:00.000Z',
             reviewed: false,
+            admin_reply_text: null,
+            replied_at: null,
           },
           {
             id: 11,
@@ -537,6 +698,8 @@ describe('Ops Admin REST API (/api/admin/*)', () => {
             message: 'Book not found',
             created_at: '2026-04-14T15:00:00.000Z',
             reviewed: false,
+            admin_reply_text: null,
+            replied_at: null,
           },
         ],
         page: 1,
@@ -557,6 +720,8 @@ describe('Ops Admin REST API (/api/admin/*)', () => {
         userId: BigInt(7),
         message: 'Great bot!',
         reviewed: true,
+        adminReplyText: 'Thanks!',
+        repliedAt: new Date('2026-04-15T10:00:00.000Z'),
         createdAt: new Date('2026-04-15T09:00:00.000Z'),
         user: { telegramId: BigInt(100200300), username: 'reader_ua' },
         category: null,
@@ -570,6 +735,8 @@ describe('Ops Admin REST API (/api/admin/*)', () => {
       const updated = await service.updateReviewed('12', true);
       expect(updated.reviewed).toBe(true);
       expect(updated.id).toBe(12);
+      expect(updated.admin_reply_text).toBe('Thanks!');
+      expect(updated.replied_at).toBe('2026-04-15T10:00:00.000Z');
 
       await expect(service.updateReviewed('999', true)).rejects.toThrow(
         NotFoundException,
@@ -578,6 +745,285 @@ describe('Ops Admin REST API (/api/admin/*)', () => {
         BadRequestException,
       );
       await expect(service.updateReviewed('12', 'yes')).rejects.toThrow(
+        BadRequestException,
+      );
+    });
+
+    it('sends feedback reply via Telegram, persists reply + reviewed=true, and handles 403 blocked gracefully', async () => {
+      const findUnique = jest
+        .fn()
+        .mockResolvedValueOnce({
+          id: 12,
+          user: { telegramId: BigInt(100200300) },
+        })
+        .mockResolvedValueOnce({
+          id: 13,
+          user: { telegramId: BigInt(555666777) },
+        })
+        .mockResolvedValueOnce(null);
+      const update = jest.fn().mockResolvedValue({});
+
+      const mockPrisma = {
+        feedback: { findUnique, update },
+      } as unknown as PrismaService;
+
+      const postMock = jest
+        .fn()
+        .mockReturnValueOnce(of({ status: 200, data: { ok: true } }))
+        .mockReturnValueOnce(
+          throwError(() => ({
+            response: {
+              status: 403,
+              data: { description: 'Forbidden: bot was blocked by the user' },
+            },
+          })),
+        );
+
+      const telegramService = new AdminTelegramService(
+        { post: postMock } as unknown as HttpService,
+        createMockConfig({ BOT_TOKEN: '12345:valid-token' }),
+      );
+      const service = new AdminFeedbackService(mockPrisma, telegramService);
+
+      const okRes = await service.replyToFeedback('12', 'Дякуємо за відгук!');
+      expect(okRes.ok).toBe(true);
+      if (okRes.ok) {
+        expect(okRes.admin_reply_text).toBe('Дякуємо за відгук!');
+        expect(typeof okRes.replied_at).toBe('string');
+      }
+      expect(update).toHaveBeenCalledWith(
+        expect.objectContaining({
+          where: { id: 12 },
+          data: expect.objectContaining({
+            adminReplyText: 'Дякуємо за відгук!',
+            reviewed: true,
+          }) as Record<string, unknown>,
+        }),
+      );
+
+      const blockedRes = await service.replyToFeedback('13', 'Привіт!');
+      expect(blockedRes).toEqual({ ok: false, reason: 'user_blocked_bot' });
+      expect(update).toHaveBeenCalledTimes(1);
+
+      await expect(service.replyToFeedback('999', 'Hi')).rejects.toThrow(
+        NotFoundException,
+      );
+      await expect(service.replyToFeedback('12', '   ')).rejects.toThrow(
+        BadRequestException,
+      );
+    });
+  });
+
+  describe('Users Analytics, Lookup, History & Direct Message (/api/admin/users/*)', () => {
+    it('returns top active users ranked by total_searches with period and exclude_admin options', async () => {
+      const queryRaw = jest.fn().mockResolvedValue([
+        {
+          user_id: '1001',
+          username: 'bookworm',
+          total_searches: 149,
+          successful_searches: 140,
+          registered_at: new Date('2025-10-01T00:00:00.000Z'),
+          last_active_at: new Date('2026-04-15T11:00:00.000Z'),
+        },
+      ]);
+      const mockPrisma = { $queryRaw: queryRaw } as unknown as PrismaService;
+      const telegramService = new AdminTelegramService(
+        { post: jest.fn() } as unknown as HttpService,
+        createMockConfig({ ADMIN_CHAT_ID: '9999' }),
+      );
+      const service = new AdminUsersService(mockPrisma, telegramService);
+
+      const params = service.parseTopUsersQuery({
+        limit: '25',
+        period: '30d',
+        exclude_admin: 'true',
+      });
+      const res = await service.getTopUsers(
+        params,
+        new Date('2026-04-15T12:00:00.000Z'),
+      );
+
+      expect(res).toEqual([
+        {
+          user_id: '1001',
+          username: 'bookworm',
+          first_name: null,
+          total_searches: 149,
+          successful_searches: 140,
+          registered_at: '2025-10-01T00:00:00.000Z',
+          last_active_at: '2026-04-15T11:00:00.000Z',
+        },
+      ]);
+      expect(() => service.parseTopUsersQuery({ period: '90d' })).toThrow(
+        BadRequestException,
+      );
+    });
+
+    it('looks up users by exact Telegram ID or case-insensitive @username and returns 404 when not found', async () => {
+      const userRecord = {
+        id: BigInt(42),
+        telegramId: BigInt(100200300),
+        username: 'Reader_UA',
+        firstSeen: new Date('2025-11-01T00:00:00.000Z'),
+        lastActive: new Date('2026-04-10T00:00:00.000Z'),
+      };
+      const findUnique = jest.fn().mockResolvedValueOnce(userRecord);
+      const findFirst = jest
+        .fn()
+        .mockResolvedValueOnce(userRecord)
+        .mockResolvedValueOnce(null);
+      const searchCount = jest
+        .fn()
+        .mockResolvedValueOnce(15)
+        .mockResolvedValueOnce(12)
+        .mockResolvedValueOnce(15)
+        .mockResolvedValueOnce(12);
+      const feedbackCount = jest.fn().mockResolvedValue(2);
+      const searchFindFirst = jest.fn().mockResolvedValue({
+        searchedAt: new Date('2026-04-15T08:00:00.000Z'),
+      });
+
+      const mockPrisma = {
+        user: { findUnique, findFirst },
+        searchLog: { count: searchCount, findFirst: searchFindFirst },
+        feedback: { count: feedbackCount },
+      } as unknown as PrismaService;
+
+      const telegramService = new AdminTelegramService(
+        { post: jest.fn() } as unknown as HttpService,
+        createMockConfig({}),
+      );
+      const service = new AdminUsersService(mockPrisma, telegramService);
+
+      const byId = await service.lookupUser('100200300');
+      expect(byId).toEqual({
+        user_id: '100200300',
+        username: 'Reader_UA',
+        first_name: null,
+        total_searches: 15,
+        successful_searches: 12,
+        feedback_count: 2,
+        registered_at: '2025-11-01T00:00:00.000Z',
+        last_active_at: '2026-04-15T08:00:00.000Z',
+      });
+
+      const byUsername = await service.lookupUser('@reader_ua');
+      expect(byUsername.user_id).toBe('100200300');
+      expect(findFirst).toHaveBeenCalledWith(
+        expect.objectContaining({
+          where: {
+            username: { equals: 'reader_ua', mode: 'insensitive' },
+          },
+        }),
+      );
+
+      await expect(service.lookupUser('unknown_user')).rejects.toThrow(
+        NotFoundException,
+      );
+      await expect(service.lookupUser('   ')).rejects.toThrow(
+        BadRequestException,
+      );
+    });
+
+    it('returns paginated newest-first user search history', async () => {
+      const mockPrisma = {
+        user: {
+          findUnique: jest.fn().mockResolvedValueOnce({
+            id: BigInt(42),
+            telegramId: BigInt(100200300),
+            username: 'reader_ua',
+            firstSeen: new Date('2025-11-01T00:00:00.000Z'),
+            lastActive: new Date('2026-04-15T00:00:00.000Z'),
+          }),
+        },
+        searchLog: {
+          findMany: jest.fn().mockResolvedValue([
+            {
+              id: 501,
+              resultCount: 4,
+              status: 'SUCCESS',
+              searchedAt: new Date('2026-04-15T10:00:00.000Z'),
+              query: { query: 'Кобзар' },
+            },
+          ]),
+          count: jest.fn().mockResolvedValue(100),
+        },
+      } as unknown as PrismaService;
+
+      const telegramService = new AdminTelegramService(
+        { post: jest.fn() } as unknown as HttpService,
+        createMockConfig({}),
+      );
+      const service = new AdminUsersService(mockPrisma, telegramService);
+
+      const res = await service.getUserSearches('100200300', {
+        page: 2,
+        limit: 50,
+      });
+      expect(res).toEqual({
+        items: [
+          {
+            id: 501,
+            query: 'Кобзар',
+            results_count: 4,
+            status: 'SUCCESS',
+            created_at: '2026-04-15T10:00:00.000Z',
+          },
+        ],
+        total: 100,
+        page: 2,
+        limit: 50,
+      });
+    });
+
+    it('sends direct message to user and handles Telegram 403 gracefully', async () => {
+      const userRecord = {
+        id: BigInt(42),
+        telegramId: BigInt(100200300),
+        username: 'reader_ua',
+        firstSeen: new Date('2025-11-01T00:00:00.000Z'),
+        lastActive: new Date('2026-04-15T00:00:00.000Z'),
+      };
+      const mockPrisma = {
+        user: {
+          findUnique: jest
+            .fn()
+            .mockResolvedValueOnce(userRecord)
+            .mockResolvedValueOnce(userRecord)
+            .mockResolvedValueOnce(null)
+            .mockResolvedValueOnce(null),
+        },
+      } as unknown as PrismaService;
+
+      const postMock = jest
+        .fn()
+        .mockReturnValueOnce(of({ status: 200, data: { ok: true } }))
+        .mockReturnValueOnce(
+          throwError(() => ({
+            response: {
+              status: 403,
+              data: { description: 'Forbidden: bot was blocked by the user' },
+            },
+          })),
+        );
+
+      const telegramService = new AdminTelegramService(
+        { post: postMock } as unknown as HttpService,
+        createMockConfig({ BOT_TOKEN: '12345:valid-token' }),
+      );
+      const service = new AdminUsersService(mockPrisma, telegramService);
+
+      expect(await service.sendDirectMessage('100200300', 'Hello!')).toEqual({
+        ok: true,
+      });
+      expect(await service.sendDirectMessage('100200300', 'Hello!')).toEqual({
+        ok: false,
+        reason: 'user_blocked_bot',
+      });
+      await expect(service.sendDirectMessage('999', 'Hello!')).rejects.toThrow(
+        NotFoundException,
+      );
+      await expect(service.sendDirectMessage('100200300', '')).rejects.toThrow(
         BadRequestException,
       );
     });
@@ -868,6 +1314,46 @@ describe('Ops Admin REST API (/api/admin/*)', () => {
         dry_run: true,
       };
 
+      const failedQueriesResp = [
+        {
+          query: 'test',
+          count: 3,
+          last_seen_at: '2026-04-15T00:00:00.000Z',
+          failure_type: 'zero_results' as const,
+        },
+      ];
+      const distributionResp = {
+        zero_query_users: 5,
+        distribution: [{ query_count: 1, user_count: 10 }],
+      };
+      const topUsersResp = [
+        {
+          user_id: '1001',
+          username: 'reader',
+          first_name: null,
+          total_searches: 10,
+          successful_searches: 9,
+          registered_at: '2026-01-01T00:00:00.000Z',
+          last_active_at: '2026-04-15T00:00:00.000Z',
+        },
+      ];
+      const lookupResp = {
+        user_id: '1001',
+        username: 'reader',
+        first_name: null,
+        total_searches: 10,
+        successful_searches: 9,
+        feedback_count: 1,
+        registered_at: '2026-01-01T00:00:00.000Z',
+        last_active_at: '2026-04-15T00:00:00.000Z',
+      };
+      const searchesResp = {
+        items: [],
+        total: 0,
+        page: 1,
+        limit: 50,
+      };
+
       const controller = new AdminController(
         {
           getAdminHealthSummary: jest.fn().mockResolvedValue(healthSummary),
@@ -876,6 +1362,12 @@ describe('Ops Admin REST API (/api/admin/*)', () => {
         {
           parseRange: jest.fn().mockReturnValue('monthly'),
           getAnalytics: jest.fn().mockResolvedValue(analyticsResp),
+          parseFailedQueriesParams: jest
+            .fn()
+            .mockReturnValue({ days: 30, limit: 50 }),
+          getFailedQueries: jest.fn().mockResolvedValue(failedQueriesResp),
+          parseExcludeAdmin: jest.fn().mockReturnValue(true),
+          getQueryDistribution: jest.fn().mockResolvedValue(distributionResp),
         } as unknown as AdminAnalyticsService,
         {
           parseListQuery: jest
@@ -890,6 +1382,13 @@ describe('Ops Admin REST API (/api/admin/*)', () => {
             message: 'ok',
             created_at: '2026-04-15T00:00:00.000Z',
             reviewed: true,
+            admin_reply_text: null,
+            replied_at: null,
+          }),
+          replyToFeedback: jest.fn().mockResolvedValue({
+            ok: true,
+            replied_at: '2026-04-15T00:00:00.000Z',
+            admin_reply_text: 'Thanks!',
           }),
         } as unknown as AdminFeedbackService,
         {
@@ -898,11 +1397,29 @@ describe('Ops Admin REST API (/api/admin/*)', () => {
           listJobs: jest.fn().mockResolvedValue({ jobs: [jobResp] }),
           getJob: jest.fn().mockResolvedValue(jobResp),
         } as unknown as AdminBroadcastService,
+        {
+          parseTopUsersQuery: jest.fn().mockReturnValue({
+            limit: 50,
+            period: 'all_time',
+            excludeAdmin: false,
+          }),
+          getTopUsers: jest.fn().mockResolvedValue(topUsersResp),
+          lookupUser: jest.fn().mockResolvedValue(lookupResp),
+          parseSearchesQuery: jest.fn().mockReturnValue({ page: 1, limit: 50 }),
+          getUserSearches: jest.fn().mockResolvedValue(searchesResp),
+          sendDirectMessage: jest.fn().mockResolvedValue({ ok: true }),
+        } as unknown as AdminUsersService,
       );
 
       expect(await controller.getHealth()).toEqual(healthSummary);
       expect(await controller.runHealthCheck()).toEqual(healthSummary);
       expect(await controller.getAnalytics('monthly')).toEqual(analyticsResp);
+      expect(await controller.getFailedQueries('30', '50')).toEqual(
+        failedQueriesResp,
+      );
+      expect(await controller.getQueryDistribution('true')).toEqual(
+        distributionResp,
+      );
       expect(await controller.listFeedback('1', '50', 'all')).toEqual(
         feedbackResp,
       );
@@ -910,6 +1427,23 @@ describe('Ops Admin REST API (/api/admin/*)', () => {
         (await controller.updateFeedbackReviewed('1', { reviewed: true }))
           .reviewed,
       ).toBe(true);
+      expect(
+        await controller.replyToFeedback('1', { text: 'Thanks!' }),
+      ).toEqual({
+        ok: true,
+        replied_at: '2026-04-15T00:00:00.000Z',
+        admin_reply_text: 'Thanks!',
+      });
+      expect(await controller.getTopUsers('50', 'all_time', 'false')).toEqual(
+        topUsersResp,
+      );
+      expect(await controller.lookupUser('1001')).toEqual(lookupResp);
+      expect(await controller.getUserSearches('1001', '1', '50')).toEqual(
+        searchesResp,
+      );
+      expect(await controller.sendUserMessage('1001', { text: 'Hi!' })).toEqual(
+        { ok: true },
+      );
       expect(
         await controller.previewBroadcast({ segment: 'admin_test' }),
       ).toEqual(previewResp);
