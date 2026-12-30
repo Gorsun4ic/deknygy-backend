@@ -47,6 +47,9 @@ import {
 } from './services/admin-broadcast.service';
 import {
   AdminCatalogService,
+  type AdminCacheClearResponse,
+  type AuthorBackfillJobState,
+  type AuthorBackfillStatusResponse,
   type AuthorDirectoryResponse,
   type CatalogAuthorAliasesUpdateResponse,
   type CatalogAuthorDetailResponse,
@@ -440,5 +443,39 @@ export class AdminController {
       limit,
     });
     return this.catalogService.getAuthorDetail(id, pagination);
+  }
+
+  @Post('catalog/backfill-authors')
+  @HttpCode(HttpStatus.ACCEPTED)
+  startCatalogAuthorBackfill(
+    @Body()
+    body?: {
+      include_search_logs?: unknown;
+      clear_cache?: unknown;
+    },
+  ): AuthorBackfillJobState {
+    if (!this.catalogService) {
+      throw new ServiceUnavailableException('Catalog service is unavailable');
+    }
+    return this.catalogService.startAuthorBackfill(body);
+  }
+
+  @Get('catalog/backfill-authors')
+  async getCatalogAuthorBackfillStatus(): Promise<AuthorBackfillStatusResponse> {
+    if (!this.catalogService) {
+      throw new ServiceUnavailableException('Catalog service is unavailable');
+    }
+    return this.catalogService.getAuthorBackfillStatus();
+  }
+
+  @Post('cache/clear')
+  @HttpCode(HttpStatus.OK)
+  async clearCache(
+    @Body() body?: { scope?: unknown },
+  ): Promise<AdminCacheClearResponse> {
+    if (!this.catalogService) {
+      throw new ServiceUnavailableException('Catalog service is unavailable');
+    }
+    return this.catalogService.clearSearchCache(body?.scope);
   }
 }
