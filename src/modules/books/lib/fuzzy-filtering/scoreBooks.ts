@@ -14,6 +14,7 @@ import {
   BONUS_SMALL_COMBINED,
   AUTHOR_WORD_SIMILARITY_THRESHOLD,
 } from '../../constants/fuzzy-thresholds';
+import { applyMerchRankingPenalty } from '../../utils/merch-penalty.util';
 
 /**
  * Scores a list of books based on query matching.
@@ -106,7 +107,7 @@ export const scoreBooks = (
       ...r.item,
       score: finalScore,
       _titleSimilarity: Math.max(titleSimilarity, titleSubSimilarity), // Store for threshold adjustment
-    } as IBookInfo & { score: number; _titleSimilarity: number };
+    };
   });
 
   // --- Final Filtering and Sorting ---
@@ -135,6 +136,7 @@ export const scoreBooks = (
     return score >= baseThreshold;
   });
 
-  // Sort by best score and remove temporary _titleSimilarity property
-  return highMatch.sort((a, b) => b.score - a.score).map((book) => book);
+  // Sort by best score and deprioritize non-book merch unless explicitly requested
+  const sorted = highMatch.sort((a, b) => b.score - a.score);
+  return applyMerchRankingPenalty(sorted, normalizedQuery);
 };
