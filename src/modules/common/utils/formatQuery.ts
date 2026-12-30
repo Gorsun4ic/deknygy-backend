@@ -1,11 +1,10 @@
-/* 
-    Gets query string and format it before sending to the API.
-    Delete special characters, links etc.
-*/
+import { QueryNormalizer } from '../../books/utils/query-normalizer';
+
+/*
+ * Sanitizes and normalizes incoming user query strings before search.
+ * Strips emojis/keycaps/list markers/URLs/filler words while keeping meaningful numbers & ISBNs.
+ */
 export const formatQuery = (query: string): string => {
   if (!query) return '';
-  const stringWithoutQuotes = query.replace(/'"`/gi, '');
-  const urlPattern = /https?:\/\/\S+|www\.\S+/gi;
-  const stringWithoutUrl = stringWithoutQuotes.replace(urlPattern, '');
-  return stringWithoutUrl.toLowerCase();
+  return QueryNormalizer.normalize(query).cleaned;
 };

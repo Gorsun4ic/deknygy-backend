@@ -26,6 +26,7 @@ import { AnalyticsModule } from '../analytics/analytics.module';
 import { UserModule } from '../user/user.module';
 import { StoreCircuitBreakerService } from './resilience/circuit-breaker.service';
 import { CatalogCacheService } from './catalog/catalog-cache.service';
+import { AuthorCatalogService } from './catalog/author-catalog.service';
 
 @Module({
   imports: [
@@ -54,12 +55,18 @@ import { CatalogCacheService } from './catalog/catalog-cache.service';
     BooksRepository,
     StoreCircuitBreakerService,
     CatalogCacheService,
+    AuthorCatalogService,
     Logger,
     SearchLogService,
     SearchLogRepository,
     CacheLogRepository,
     CacheLogService,
   ],
-  exports: [BooksService, StoreCircuitBreakerService, CatalogCacheService],
+  exports: [
+    BooksService,
+    StoreCircuitBreakerService,
+    CatalogCacheService,
+    AuthorCatalogService,
+  ],
 })
 export class BooksModule {}
