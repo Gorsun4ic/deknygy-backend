@@ -31,6 +31,39 @@ export class BooksRepository {
     return newQuery.id;
   }
 
+  async findBookIdsByLinks(links: string[]): Promise<Map<string, number>> {
+    const uniqueLinks = Array.from(
+      new Set(links.map((l) => l.trim()).filter(Boolean)),
+    );
+    const result = new Map<string, number>();
+    if (
+      uniqueLinks.length === 0 ||
+      typeof this.prisma?.book?.findMany !== 'function'
+    ) {
+      return result;
+    }
+
+    try {
+      const rows = await this.prisma.book.findMany({
+        where: { link: { in: uniqueLinks } },
+        select: { id: true, link: true },
+      });
+      if (Array.isArray(rows)) {
+        for (const row of rows) {
+          if (row.link && typeof row.id === 'number') {
+            result.set(row.link, row.id);
+          }
+        }
+      }
+    } catch (error) {
+      this.logger.warn(
+        `Failed to resolve book IDs by link: ${error instanceof Error ? error.message : String(error)}`,
+      );
+    }
+
+    return result;
+  }
+
   async saveBooks(unifiedBooks: IBookInfo[], queryId?: number | null) {
     const savedBooks: Book[] = [];
     const liveBooksToHarvest: Array<{ id?: number; author?: string | null }> =

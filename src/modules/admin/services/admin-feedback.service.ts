@@ -12,7 +12,7 @@ export type ReviewedFilter = 'all' | 'true' | 'false';
 
 export interface AdminFeedbackItem {
   id: number;
-  user_id: number;
+  user_id: string;
   telegram_id: string;
   username: string | null;
   message: string;
@@ -75,7 +75,7 @@ function mapFeedbackRow(row: FeedbackRowWithRelations): AdminFeedbackItem {
 
   return {
     id: row.id,
-    user_id: Number(row.userId),
+    user_id: row.user ? String(row.user.telegramId) : String(row.userId),
     telegram_id: row.user ? String(row.user.telegramId) : '',
     username: row.user?.username ?? null,
     message:
