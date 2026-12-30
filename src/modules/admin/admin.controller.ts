@@ -1,17 +1,28 @@
 import {
   Body,
   Controller,
+  Delete,
   Get,
   HttpCode,
   HttpStatus,
+  Optional,
   Param,
   Patch,
   Post,
   Query,
+  ServiceUnavailableException,
   UseFilters,
   UseGuards,
 } from '@nestjs/common';
 import { SkipThrottle } from '@nestjs/throttler';
+import {
+  BooksService,
+  type SearchPipelineDebugResponse,
+} from '../books/books.service';
+import {
+  SearchSynonymsService,
+  type SearchSynonymItem,
+} from '../books/catalog/search-synonyms.service';
 import {
   type AdminHealthResponse,
   StoreHealthService,
@@ -21,11 +32,13 @@ import { AdminAuthGuard } from './guards/admin-auth.guard';
 import {
   AdminAnalyticsService,
   type AdminAnalyticsResponse,
+  type DailySearchesResponse,
   type FailedQueryLogItem,
   type QueryDistributionResponse,
 } from './services/admin-analytics.service';
 import {
   AdminBroadcastService,
+  type BroadcastHistoryResponse,
   type BroadcastJobListResponse,
   type BroadcastJobResponse,
   type BroadcastPreviewResponse,
@@ -56,6 +69,8 @@ export class AdminController {
     private readonly feedbackService: AdminFeedbackService,
     private readonly broadcastService: AdminBroadcastService,
     private readonly usersService: AdminUsersService,
+    @Optional() private readonly booksService?: BooksService,
+    @Optional() private readonly synonymsService?: SearchSynonymsService,
   ) {}
 
   @Get('health')
@@ -96,6 +111,63 @@ export class AdminController {
     const parsedExcludeAdmin =
       this.analyticsService.parseExcludeAdmin(excludeAdmin);
     return this.analyticsService.getQueryDistribution(parsedExcludeAdmin);
+  }
+
+  @Get('analytics/daily-searches')
+  async getDailySearches(
+    @Query('date') date?: string,
+    @Query('status') status?: string,
+    @Query('page') page?: string,
+    @Query('limit') limit?: string,
+  ): Promise<DailySearchesResponse> {
+    const params = this.analyticsService.parseDailySearchesParams({
+      date,
+      status,
+      page,
+      limit,
+    });
+    return this.analyticsService.getDailySearches(params);
+  }
+
+  @Post('search/debug')
+  @HttpCode(HttpStatus.OK)
+  async debugSearch(
+    @Body() body?: { query?: unknown },
+  ): Promise<SearchPipelineDebugResponse> {
+    if (!this.booksService) {
+      throw new ServiceUnavailableException('Search service is unavailable');
+    }
+    return this.booksService.debugSearchPipeline(body?.query);
+  }
+
+  @Get('synonyms')
+  async listSynonyms(): Promise<SearchSynonymItem[]> {
+    if (!this.synonymsService) {
+      throw new ServiceUnavailableException('Synonyms service is unavailable');
+    }
+    return this.synonymsService.listSynonyms();
+  }
+
+  @Post('synonyms')
+  @HttpCode(HttpStatus.OK)
+  async createOrUpdateSynonym(
+    @Body() body?: { source_term?: unknown; target_term?: unknown },
+  ): Promise<SearchSynonymItem> {
+    if (!this.synonymsService) {
+      throw new ServiceUnavailableException('Synonyms service is unavailable');
+    }
+    return this.synonymsService.upsertSynonym(
+      body?.source_term,
+      body?.target_term,
+    );
+  }
+
+  @Delete('synonyms/:id')
+  async deleteSynonym(@Param('id') id: string): Promise<{ ok: true }> {
+    if (!this.synonymsService) {
+      throw new ServiceUnavailableException('Synonyms service is unavailable');
+    }
+    return this.synonymsService.deleteSynonym(id);
   }
 
   @Get('feedback')
@@ -195,6 +267,15 @@ export class AdminController {
   @Get('broadcast')
   async listBroadcastJobs(): Promise<BroadcastJobListResponse> {
     return this.broadcastService.listJobs();
+  }
+
+  @Get('broadcast/history')
+  async getBroadcastHistory(
+    @Query('page') page?: string,
+    @Query('limit') limit?: string,
+  ): Promise<BroadcastHistoryResponse> {
+    const params = this.broadcastService.parseHistoryQuery({ page, limit });
+    return this.broadcastService.getHistory(params);
   }
 
   @Get('broadcast/:job_id')

@@ -19,11 +19,13 @@ export interface AdminStoreHealthItem {
   last_checked_at: string;
   error_rate: number;
   avg_latency_ms: number;
+  p95_latency_ms: number;
   last_error_snippet: string | null;
 }
 
 export interface AdminHealthResponse {
   checked_at: string;
+  cache_hit_rate_24h: number;
   stores: AdminStoreHealthItem[];
 }
 
@@ -152,8 +154,39 @@ export class StoreHealthService {
     return this.latestReport;
   }
 
+  async getCacheHitRate24h(now: Date = new Date()): Promise<number> {
+    if (!this.prisma?.searchLog?.count) {
+      return 0;
+    }
+    const cutoff = new Date(now.getTime() - 24 * 60 * 60 * 1000);
+    try {
+      const [total, cacheHits] = await Promise.all([
+        this.prisma.searchLog.count({
+          where: { searchedAt: { gte: cutoff } },
+        }),
+        this.prisma.searchLog.count({
+          where: {
+            searchedAt: { gte: cutoff },
+            servedFromCache: true,
+          },
+        }),
+      ]);
+      if (!total || total <= 0) {
+        return 0;
+      }
+      const pct = (cacheHits / total) * 100;
+      return Math.min(100, Math.max(0, Number(pct.toFixed(1))));
+    } catch (error) {
+      this.logger.warn(
+        `[HEALTH CHECK] Failed to compute 24h cache hit rate: ${error instanceof Error ? error.message : String(error)}`,
+      );
+      return 0;
+    }
+  }
+
   formatRunReportForAdmin(
     runReport: HealthCheckRunReport,
+    cacheHitRate24h: number = 0,
   ): AdminHealthResponse {
     const stores: AdminStoreHealthItem[] = [...runReport.stores]
       .sort((a, b) => a.storeName.localeCompare(b.storeName))
@@ -163,6 +196,7 @@ export class StoreHealthService {
         last_checked_at: report.checkedAt,
         error_rate: report.errorRate,
         avg_latency_ms: report.avgLatencyMs,
+        p95_latency_ms: report.p95LatencyMs,
         last_error_snippet: report.errorSnippet
           ? report.errorSnippet.slice(0, 300)
           : null,
@@ -170,6 +204,7 @@ export class StoreHealthService {
 
     return {
       checked_at: runReport.completedAt,
+      cache_hit_rate_24h: cacheHitRate24h,
       stores,
     };
   }
@@ -196,6 +231,7 @@ export class StoreHealthService {
               lastCheckedAt,
               errorRate: report.errorRate,
               avgLatencyMs: report.avgLatencyMs,
+              p95LatencyMs: report.p95LatencyMs,
               lastErrorSnippet,
             },
             update: {
@@ -203,6 +239,7 @@ export class StoreHealthService {
               lastCheckedAt,
               errorRate: report.errorRate,
               avgLatencyMs: report.avgLatencyMs,
+              p95LatencyMs: report.p95LatencyMs,
               lastErrorSnippet,
             },
           });
@@ -216,6 +253,8 @@ export class StoreHealthService {
   }
 
   async getAdminHealthSummary(): Promise<AdminHealthResponse> {
+    const cacheHitRate24h = await this.getCacheHitRate24h();
+
     if (this.prisma) {
       try {
         const snapshots = await this.prisma.storeHealthSnapshot.findMany({
@@ -233,12 +272,21 @@ export class StoreHealthService {
             if (ms > latestMs) {
               latestMs = ms;
             }
+            const avgLatency = Math.round(Number(snapshot.avgLatencyMs ?? 0));
+            const rawP95 = (snapshot as { p95LatencyMs?: number | null })
+              .p95LatencyMs;
+            const p95Latency =
+              typeof rawP95 === 'number' && Number.isFinite(rawP95)
+                ? Math.round(rawP95)
+                : avgLatency;
+
             return {
               store_name: snapshot.storeName,
               status: normalizePersistedStatus(snapshot.status),
               last_checked_at: checkedDate.toISOString(),
               error_rate: Number(snapshot.errorRate ?? 0),
-              avg_latency_ms: Math.round(Number(snapshot.avgLatencyMs ?? 0)),
+              avg_latency_ms: avgLatency,
+              p95_latency_ms: p95Latency,
               last_error_snippet: snapshot.lastErrorSnippet ?? null,
             };
           });
@@ -248,6 +296,7 @@ export class StoreHealthService {
               latestMs > 0
                 ? new Date(latestMs).toISOString()
                 : new Date().toISOString(),
+            cache_hit_rate_24h: cacheHitRate24h,
             stores,
           };
         }
@@ -259,11 +308,12 @@ export class StoreHealthService {
     }
 
     if (this.latestReport) {
-      return this.formatRunReportForAdmin(this.latestReport);
+      return this.formatRunReportForAdmin(this.latestReport, cacheHitRate24h);
     }
 
     return {
       checked_at: new Date().toISOString(),
+      cache_hit_rate_24h: cacheHitRate24h,
       stores: [],
     };
   }
@@ -271,8 +321,11 @@ export class StoreHealthService {
   async runAndGetAdminHealth(
     options: SmokeTestOptions = {},
   ): Promise<AdminHealthResponse> {
-    const report = await this.runSmokeTest(options);
-    return this.formatRunReportForAdmin(report);
+    const [report, cacheHitRate24h] = await Promise.all([
+      this.runSmokeTest(options),
+      this.getCacheHitRate24h(),
+    ]);
+    return this.formatRunReportForAdmin(report, cacheHitRate24h);
   }
 
   private async probeSingleQuery(

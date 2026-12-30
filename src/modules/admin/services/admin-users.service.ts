@@ -189,13 +189,24 @@ export class AdminUsersService {
       conditions.push(Prisma.sql`sl."searchedAt" >= ${cutoff}`);
     }
 
-    if (params.excludeAdmin) {
-      const excludedAdminIds = this.telegramService.getAdminTelegramBigInts();
-      if (excludedAdminIds.length > 0) {
-        conditions.push(
-          Prisma.sql`u."telegramId" NOT IN (${Prisma.join(excludedAdminIds)})`,
-        );
+    const baseExcluded = this.telegramService.getExcludedUserBigInts();
+    const extraAdmins = params.excludeAdmin
+      ? this.telegramService.getAdminTelegramBigInts()
+      : [];
+    const excludedSet = new Set<string>();
+    const excludedIds: bigint[] = [];
+    for (const id of [...baseExcluded, ...extraAdmins]) {
+      const key = id.toString();
+      if (!excludedSet.has(key)) {
+        excludedSet.add(key);
+        excludedIds.push(id);
       }
+    }
+
+    if (excludedIds.length > 0) {
+      conditions.push(
+        Prisma.sql`u."telegramId" NOT IN (${Prisma.join(excludedIds)})`,
+      );
     }
 
     const whereClause =

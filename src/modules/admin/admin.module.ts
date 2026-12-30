@@ -1,5 +1,6 @@
 import { Module } from '@nestjs/common';
 import { ConfigModule } from '@nestjs/config';
+import { BooksModule } from '../books/books.module';
 import { ResilientHttpModule } from '../common/http/resilient-http.module';
 import { HealthCheckModule } from '../health-check/health-check.module';
 import { PrismaModule } from '../prisma/prisma.module';
@@ -13,7 +14,13 @@ import { AdminTelegramService } from './services/admin-telegram.service';
 import { AdminUsersService } from './services/admin-users.service';
 
 @Module({
-  imports: [ConfigModule, PrismaModule, HealthCheckModule, ResilientHttpModule],
+  imports: [
+    ConfigModule,
+    PrismaModule,
+    HealthCheckModule,
+    ResilientHttpModule,
+    BooksModule,
+  ],
   controllers: [AdminController],
   providers: [
     AdminAuthGuard,

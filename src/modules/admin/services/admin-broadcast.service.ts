@@ -51,6 +51,26 @@ export interface BroadcastJobListResponse {
   jobs: BroadcastJobResponse[];
 }
 
+export interface BroadcastHistoryItem {
+  id: string;
+  segment: BroadcastSegment;
+  message_text: string;
+  status: BroadcastJobStatus;
+  total: number;
+  sent: number;
+  failed: number;
+  blocked_by_user: number;
+  started_at: string;
+  finished_at: string | null;
+}
+
+export interface BroadcastHistoryResponse {
+  total: number;
+  page: number;
+  limit: number;
+  items: BroadcastHistoryItem[];
+}
+
 interface TelegramErrorShape {
   response?: {
     status?: number;
@@ -613,5 +633,78 @@ export class AdminBroadcastService {
     });
 
     return { jobs };
+  }
+
+  parseHistoryQuery(query: { page?: string; limit?: string }): {
+    page: number;
+    limit: number;
+  } {
+    let page = 1;
+    if (query.page !== undefined && query.page !== '') {
+      if (!/^\d+$/.test(query.page)) {
+        throw new BadRequestException('page must be a positive integer');
+      }
+      page = Number.parseInt(query.page, 10);
+      if (!Number.isSafeInteger(page) || page < 1) {
+        throw new BadRequestException('page must be a positive integer');
+      }
+    }
+
+    let limit = 20;
+    if (query.limit !== undefined && query.limit !== '') {
+      if (!/^\d+$/.test(query.limit)) {
+        throw new BadRequestException(
+          'limit must be an integer between 1 and 100',
+        );
+      }
+      limit = Number.parseInt(query.limit, 10);
+      if (!Number.isSafeInteger(limit) || limit < 1 || limit > 100) {
+        throw new BadRequestException(
+          'limit must be an integer between 1 and 100',
+        );
+      }
+    }
+
+    return { page, limit };
+  }
+
+  async getHistory(params: {
+    page: number;
+    limit: number;
+  }): Promise<BroadcastHistoryResponse> {
+    const { page, limit } = params;
+
+    const [rows, total] = await Promise.all([
+      this.prisma.broadcastJob.findMany({
+        orderBy: [{ createdAt: 'desc' }, { id: 'desc' }],
+        skip: (page - 1) * limit,
+        take: limit,
+      }),
+      this.prisma.broadcastJob.count(),
+    ]);
+
+    const items: BroadcastHistoryItem[] = (rows ?? []).map((row) => {
+      const live = this.jobsCache.get(row.id);
+      const mapped = live ? live : mapJobRowToResponse(row);
+      return {
+        id: mapped.job_id,
+        segment: mapped.segment,
+        message_text: mapped.message_text,
+        status: mapped.status,
+        total: mapped.total,
+        sent: mapped.sent,
+        failed: mapped.failed,
+        blocked_by_user: mapped.blocked_by_user,
+        started_at: mapped.started_at ?? mapped.created_at,
+        finished_at: mapped.finished_at,
+      };
+    });
+
+    return {
+      total,
+      page,
+      limit,
+      items,
+    };
   }
 }

@@ -27,6 +27,7 @@ import { UserModule } from '../user/user.module';
 import { StoreCircuitBreakerService } from './resilience/circuit-breaker.service';
 import { CatalogCacheService } from './catalog/catalog-cache.service';
 import { AuthorCatalogService } from './catalog/author-catalog.service';
+import { SearchSynonymsService } from './catalog/search-synonyms.service';
 
 @Module({
   imports: [
@@ -56,6 +57,7 @@ import { AuthorCatalogService } from './catalog/author-catalog.service';
     StoreCircuitBreakerService,
     CatalogCacheService,
     AuthorCatalogService,
+    SearchSynonymsService,
     Logger,
     SearchLogService,
     SearchLogRepository,
@@ -67,6 +69,7 @@ import { AuthorCatalogService } from './catalog/author-catalog.service';
     StoreCircuitBreakerService,
     CatalogCacheService,
     AuthorCatalogService,
+    SearchSynonymsService,
   ],
 })
 export class BooksModule {}
