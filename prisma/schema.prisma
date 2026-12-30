@@ -10,7 +10,9 @@ model Book {
   id              Int       @id @default(autoincrement())
   title           String
   normalizedTitle String?
+  phoneticTitle   String?
   author          String?
+  phoneticAuthor  String?
   isbn            String?
   publisher       String?
   link            String    @unique
@@ -30,6 +32,8 @@ model Book {
   @@index([formatId])
   @@index([isbn])
   @@index([normalizedTitle])
+  @@index([phoneticTitle])
+  @@index([phoneticAuthor])
   @@index([updatedAt])
 }
 
@@ -235,4 +239,32 @@ model BroadcastJob {
   createdAt     DateTime  @default(now())
 
   @@index([createdAt])
+}
+
+model Author {
+  id             Int           @id @default(autoincrement())
+  canonicalName  String        @unique
+  normalizedName String
+  phoneticKey    String
+  createdAt      DateTime      @default(now())
+  updatedAt      DateTime      @default(now()) @updatedAt
+  aliases        AuthorAlias[]
+
+  @@index([normalizedName])
+  @@index([phoneticKey])
+}
+
+model AuthorAlias {
+  id             Int      @id @default(autoincrement())
+  authorId       Int
+  author         Author   @relation(fields: [authorId], references: [id], onDelete: Cascade)
+  alias          String
+  normalizedName String
+  phoneticKey    String
+  createdAt      DateTime @default(now())
+
+  @@unique([authorId, normalizedName])
+  @@index([authorId])
+  @@index([normalizedName])
+  @@index([phoneticKey])
 }
