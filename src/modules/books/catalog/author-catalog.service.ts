@@ -1,0 +1,447 @@
+import { Injectable, Logger } from '@nestjs/common';
+import { Prisma } from '@prisma/client';
+import { PrismaService } from '../../prisma/prisma.service';
+import {
+  normalizeUkrainianApostrophes,
+  phoneticSimilarity,
+  toPhoneticKey,
+} from '../utils/phonetic.util';
+
+export interface ResolvedLocalAuthor {
+  author: string;
+  matchedAlias: string;
+  title: string;
+  isAuthorOnly: boolean;
+}
+
+export interface ExtractedAuthorRecord {
+  canonicalName: string;
+  normalizedName: string;
+  phoneticKey: string;
+  aliases: Array<{
+    alias: string;
+    normalizedName: string;
+    phoneticKey: string;
+  }>;
+}
+
+interface CandidateSpan {
+  phrase: string;
+  normalized: string;
+  phoneticKey: string;
+  startIndex: number;
+  endIndex: number;
+  tokenCount: number;
+  remainingTitle: string;
+}
+
+interface TrgmAliasRow {
+  alias: string;
+  normalizedName: string;
+  phoneticKey: string;
+  canonicalName: string;
+  sim: number;
+}
+
+const IGNORED_AUTHOR_VALUES = new Set([
+  'невідомий',
+  'невідомий автор',
+  'без автора',
+  'колектив авторів',
+  'різні автори',
+  'автор невідомий',
+  'unknown',
+  'various',
+  'n/a',
+]);
+
+export function normalizeAuthorText(raw: string): string {
+  if (!raw) return '';
+  const unified = normalizeUkrainianApostrophes(raw);
+  const placeholder = '\uE000';
+  const protectedApostrophes = unified.replace(
+    /(?<=\p{L})'(?=\p{L})/gu,
+    placeholder,
+  );
+  return protectedApostrophes
+    .replace(/[^\p{L}\p{N}\s\uE000]+/gu, ' ')
+    .replace(/\uE000/g, "'")
+    .replace(/\s+/g, ' ')
+    .trim()
+    .toLowerCase();
+}
+
+function isInitialToken(token: string): boolean {
+  const clean = token.replace(/\.+$/g, '');
+  return clean.length <= 2;
+}
+
+/**
+ * Splits a raw bookstore author string (which may contain multiple comma/semicolon-separated authors)
+ * into clean canonical author records plus searchable aliases (full name, reversed order, surname).
+ */
+export function extractAuthorVariants(
+  rawAuthor: string | null | undefined,
+): ExtractedAuthorRecord[] {
+  if (!rawAuthor || typeof rawAuthor !== 'string') {
+    return [];
+  }
+
+  const parts = rawAuthor
+    .split(/[,;/]|\s+(?:та|and|&)\s+/i)
+    .map((part) =>
+      normalizeUkrainianApostrophes(part).replace(/\s+/g, ' ').trim(),
+    )
+    .filter(Boolean);
+
+  const records: ExtractedAuthorRecord[] = [];
+  const seenCanonical = new Set<string>();
+
+  for (const part of parts) {
+    const normalizedName = normalizeAuthorText(part);
+    if (
+      !normalizedName ||
+      normalizedName.length < 3 ||
+      IGNORED_AUTHOR_VALUES.has(normalizedName)
+    ) {
+      continue;
+    }
+
+    const phoneticKey = toPhoneticKey(normalizedName);
+    if (!phoneticKey || phoneticKey.length < 3) {
+      continue;
+    }
+
+    if (seenCanonical.has(normalizedName)) {
+      continue;
+    }
+    seenCanonical.add(normalizedName);
+
+    const aliasMap = new Map<
+      string,
+      { alias: string; normalizedName: string; phoneticKey: string }
+    >();
+
+    const addAlias = (aliasText: string) => {
+      const norm = normalizeAuthorText(aliasText);
+      const phon = toPhoneticKey(norm);
+      if (norm.length >= 3 && phon.length >= 3 && !aliasMap.has(norm)) {
+        aliasMap.set(norm, {
+          alias: aliasText.trim(),
+          normalizedName: norm,
+          phoneticKey: phon,
+        });
+      }
+    };
+
+    // 1. Canonical full name
+    addAlias(part);
+
+    const tokens = part
+      .split(/\s+/)
+      .map((t) => t.trim())
+      .filter(Boolean);
+
+    if (tokens.length === 2) {
+      // 2. Reversed name ("Коцюбинський Михайло" <-> "Михайло Коцюбинський")
+      addAlias(`${tokens[1]} ${tokens[0]}`);
+
+      // 3. Standalone surname alias
+      const [first, second] = tokens;
+      if (
+        isInitialToken(first) &&
+        !isInitialToken(second) &&
+        second.length >= 4
+      ) {
+        addAlias(second);
+      } else if (
+        isInitialToken(second) &&
+        !isInitialToken(first) &&
+        first.length >= 4
+      ) {
+        addAlias(first);
+      } else if (second.length >= 4) {
+        addAlias(second);
+      }
+    } else if (tokens.length >= 3) {
+      const nonInitials = tokens.filter((t) => !isInitialToken(t));
+      const lastNonInitial = nonInitials[nonInitials.length - 1];
+      if (lastNonInitial && lastNonInitial.length >= 4) {
+        addAlias(lastNonInitial);
+      }
+      if (nonInitials.length === 2) {
+        addAlias(`${nonInitials[0]} ${nonInitials[1]}`);
+        addAlias(`${nonInitials[1]} ${nonInitials[0]}`);
+      }
+    }
+
+    records.push({
+      canonicalName: part,
+      normalizedName,
+      phoneticKey,
+      aliases: Array.from(aliasMap.values()),
+    });
+  }
+
+  return records;
+}
+
+@Injectable()
+export class AuthorCatalogService {
+  private readonly logger = new Logger(AuthorCatalogService.name);
+
+  constructor(private readonly prisma: PrismaService) {}
+
+  /**
+   * Harvests canonical authors and aliases from scraped books into the local Author catalog.
+   * Non-fatal by design: DB errors are logged and swallowed so search never fails.
+   */
+  async harvestAuthorsFromBooks(
+    books: Array<{ author?: string | null }>,
+  ): Promise<number> {
+    if (!Array.isArray(books) || books.length === 0) {
+      return 0;
+    }
+
+    const deduped = new Map<string, ExtractedAuthorRecord>();
+    for (const book of books) {
+      for (const record of extractAuthorVariants(book.author)) {
+        if (!deduped.has(record.normalizedName)) {
+          deduped.set(record.normalizedName, record);
+        }
+      }
+    }
+
+    if (deduped.size === 0) {
+      return 0;
+    }
+
+    let harvested = 0;
+
+    for (const record of deduped.values()) {
+      try {
+        const author = await this.prisma.author.upsert({
+          where: { canonicalName: record.canonicalName },
+          update: {
+            normalizedName: record.normalizedName,
+            phoneticKey: record.phoneticKey,
+          },
+          create: {
+            canonicalName: record.canonicalName,
+            normalizedName: record.normalizedName,
+            phoneticKey: record.phoneticKey,
+          },
+        });
+
+        for (const alias of record.aliases) {
+          await this.prisma.authorAlias.upsert({
+            where: {
+              authorId_normalizedName: {
+                authorId: author.id,
+                normalizedName: alias.normalizedName,
+              },
+            },
+            update: {
+              alias: alias.alias,
+              phoneticKey: alias.phoneticKey,
+            },
+            create: {
+              authorId: author.id,
+              alias: alias.alias,
+              normalizedName: alias.normalizedName,
+              phoneticKey: alias.phoneticKey,
+            },
+          });
+        }
+
+        harvested += 1;
+      } catch (error) {
+        this.logger.warn(
+          `Failed to harvest author "${record.canonicalName}": ${error instanceof Error ? error.message : String(error)}`,
+        );
+      }
+    }
+
+    return harvested;
+  }
+
+  /**
+   * Builds candidate prefix/suffix token spans from a cleaned query to test against local authors.
+   */
+  private buildCandidateSpans(cleanedQuery: string): CandidateSpan[] {
+    const tokens = cleanedQuery
+      .split(/\s+/)
+      .map((t) => t.trim())
+      .filter(Boolean);
+
+    if (tokens.length === 0 || tokens.length > 12) {
+      return [];
+    }
+
+    const spans: CandidateSpan[] = [];
+    const seenSpanKey = new Set<string>();
+
+    const addSpan = (start: number, end: number) => {
+      const phrase = tokens.slice(start, end).join(' ');
+      const normalized = normalizeAuthorText(phrase);
+      const phoneticKey = toPhoneticKey(normalized);
+      const tokenCount = end - start;
+
+      // Single-token candidates must be at least 4 chars to prevent false positives on short words
+      if (tokenCount === 1 && normalized.length < 4) {
+        return;
+      }
+      if (normalized.length < 3 || phoneticKey.length < 3) {
+        return;
+      }
+
+      const key = `${start}:${end}`;
+      if (seenSpanKey.has(key)) return;
+      seenSpanKey.add(key);
+
+      const remainingTokens = [...tokens.slice(0, start), ...tokens.slice(end)];
+
+      spans.push({
+        phrase,
+        normalized,
+        phoneticKey,
+        startIndex: start,
+        endIndex: end,
+        tokenCount,
+        remainingTitle: remainingTokens.join(' ').trim(),
+      });
+    };
+
+    const maxSpan = Math.min(3, tokens.length);
+    for (let len = maxSpan; len >= 1; len -= 1) {
+      // Prefix span (e.g. "коцюбинський інтермецо" -> "коцюбинський")
+      addSpan(0, len);
+      // Suffix span (e.g. "інтермецо коцюбинський" -> "коцюбинський")
+      if (tokens.length > len) {
+        addSpan(tokens.length - len, tokens.length);
+      }
+    }
+
+    return spans;
+  }
+
+  /**
+   * Resolves an author from the local Author/AuthorAlias tables (exact + phonetic + pg_trgm)
+   * BEFORE falling back to external providers like Yakaboo.
+   */
+  async resolveAuthorFromQuery(
+    cleanedQuery: string,
+  ): Promise<ResolvedLocalAuthor | null> {
+    const spans = this.buildCandidateSpans(cleanedQuery);
+    if (spans.length === 0) {
+      return null;
+    }
+
+    // 1. Exact lookup on normalizedName or phoneticKey
+    const normalizedCandidates = [...new Set(spans.map((s) => s.normalized))];
+    const phoneticCandidates = [...new Set(spans.map((s) => s.phoneticKey))];
+
+    try {
+      const exactMatches = await this.prisma.authorAlias.findMany({
+        where: {
+          OR: [
+            { normalizedName: { in: normalizedCandidates } },
+            { phoneticKey: { in: phoneticCandidates } },
+          ],
+        },
+        include: {
+          author: true,
+        },
+        take: 30,
+      });
+
+      if (Array.isArray(exactMatches) && exactMatches.length > 0) {
+        for (const span of spans) {
+          const direct = exactMatches.find(
+            (m) =>
+              m.normalizedName === span.normalized &&
+              Boolean(m.author?.canonicalName),
+          );
+          if (direct?.author) {
+            return {
+              author: direct.author.canonicalName,
+              matchedAlias: direct.alias,
+              title: span.remainingTitle,
+              isAuthorOnly: span.remainingTitle.length === 0,
+            };
+          }
+
+          const phonetic = exactMatches.find(
+            (m) =>
+              m.phoneticKey === span.phoneticKey &&
+              Boolean(m.author?.canonicalName),
+          );
+          if (phonetic?.author) {
+            return {
+              author: phonetic.author.canonicalName,
+              matchedAlias: phonetic.alias,
+              title: span.remainingTitle,
+              isAuthorOnly: span.remainingTitle.length === 0,
+            };
+          }
+        }
+      }
+    } catch (error) {
+      this.logger.warn(
+        `Exact local author lookup failed: ${error instanceof Error ? error.message : String(error)}`,
+      );
+    }
+
+    // 2. Fuzzy pg_trgm lookup on normalizedName and phoneticKey (parameterized Prisma.sql)
+    const fuzzySpans = spans
+      .filter((s) => s.normalized.length >= 4)
+      .slice(0, 4);
+
+    for (const span of fuzzySpans) {
+      try {
+        const minThreshold = span.remainingTitle.length === 0 ? 0.72 : 0.58;
+        const rows = await this.prisma.$queryRaw<TrgmAliasRow[]>(Prisma.sql`
+          SELECT
+            aa."alias",
+            aa."normalizedName",
+            aa."phoneticKey",
+            a."canonicalName",
+            GREATEST(
+              similarity(aa."normalizedName", ${span.normalized}),
+              similarity(aa."phoneticKey", ${span.phoneticKey})
+            ) AS sim
+          FROM "AuthorAlias" aa
+          INNER JOIN "Author" a ON a."id" = aa."authorId"
+          WHERE similarity(aa."normalizedName", ${span.normalized}) >= ${minThreshold}
+             OR similarity(aa."phoneticKey", ${span.phoneticKey}) >= ${minThreshold}
+          ORDER BY sim DESC
+          LIMIT 3
+        `);
+
+        if (Array.isArray(rows) && rows.length > 0) {
+          const best = rows[0];
+          const verifiedSim = Math.max(
+            Number(best.sim) || 0,
+            phoneticSimilarity(span.phrase, best.alias),
+          );
+          if (verifiedSim >= minThreshold && best.canonicalName) {
+            return {
+              author: best.canonicalName,
+              matchedAlias: best.alias,
+              title: span.remainingTitle,
+              isAuthorOnly: span.remainingTitle.length === 0,
+            };
+          }
+        }
+      } catch (error) {
+        this.logger.warn(
+          `Trigram local author lookup skipped: ${error instanceof Error ? error.message : String(error)}`,
+        );
+        // If pg_trgm isn't available yet on a local/mock DB, stop retrying raw SQL for remaining spans
+        break;
+      }
+    }
+
+    return null;
+  }
+}

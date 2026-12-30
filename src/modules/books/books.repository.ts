@@ -1,15 +1,18 @@
-import { Injectable, Logger } from '@nestjs/common';
+import { Injectable, Logger, Optional } from '@nestjs/common';
 import { PrismaService } from '../prisma/prisma.service';
 import { IBookInfo } from '../common/interfaces/api/book.info';
 import { Book } from '@prisma/client';
 import { normalizeString } from './utils/normalizeString';
-import { removeSymbolsExceptNumbers } from './utils/getNumbersFromString';
+import { normalizeIsbn } from './utils/isbn.util';
+import { toPhoneticKey } from './utils/phonetic.util';
+import { AuthorCatalogService } from './catalog/author-catalog.service';
 
 @Injectable()
 export class BooksRepository {
   constructor(
     private prisma: PrismaService,
     private logger: Logger,
+    @Optional() private readonly authorCatalog?: AuthorCatalogService,
   ) {}
 
   async getOrCreateQueryId(query: string): Promise<number> {
@@ -30,6 +33,7 @@ export class BooksRepository {
 
   async saveBooks(unifiedBooks: IBookInfo[], queryId: number) {
     const savedBooks: Book[] = [];
+    const liveBooksToHarvest: IBookInfo[] = [];
     const formatNames: Record<number, string> = {
       1: 'Physical',
       2: 'E-book',
@@ -40,6 +44,8 @@ export class BooksRepository {
       if (book.isCachedPrice) {
         continue;
       }
+
+      liveBooksToHarvest.push(book);
 
       try {
         const storeTitle = book.store;
@@ -58,16 +64,19 @@ export class BooksRepository {
         });
 
         const normalizedTitle = normalizeString(book.title);
-        const cleanIsbn = book.isbn
-          ? removeSymbolsExceptNumbers(book.isbn) || null
+        const phoneticTitle = toPhoneticKey(book.title) || null;
+        const phoneticAuthor = book.author
+          ? toPhoneticKey(book.author) || null
           : null;
+        const cleanIsbn = normalizeIsbn(book.isbn);
 
         const dbBook = await this.prisma.book.upsert({
           where: { link: book.link },
           update: {
             title: book.title,
             normalizedTitle,
-            ...(book.author ? { author: book.author } : {}),
+            phoneticTitle,
+            ...(book.author ? { author: book.author, phoneticAuthor } : {}),
             ...(cleanIsbn ? { isbn: cleanIsbn } : {}),
             ...(book.publisher ? { publisher: book.publisher } : {}),
             available: book.available ?? false,
@@ -75,7 +84,9 @@ export class BooksRepository {
           create: {
             title: book.title,
             normalizedTitle,
+            phoneticTitle,
             author: book.author ?? null,
+            phoneticAuthor,
             isbn: cleanIsbn,
             publisher: book.publisher ?? null,
             link: book.link,
@@ -113,6 +124,10 @@ export class BooksRepository {
       } catch (error) {
         this.logger.error(`Failed to save book with link: ${book.link}`, error);
       }
+    }
+
+    if (this.authorCatalog && liveBooksToHarvest.length > 0) {
+      await this.authorCatalog.harvestAuthorsFromBooks(liveBooksToHarvest);
     }
 
     return savedBooks;

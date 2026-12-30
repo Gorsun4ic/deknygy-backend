@@ -1,4 +1,5 @@
 import { Injectable, Logger } from '@nestjs/common';
+import { Prisma } from '@prisma/client';
 import { PrismaService } from '../../prisma/prisma.service';
 import { RedisService } from '../../redis/redis.service';
 import {
@@ -6,10 +7,28 @@ import {
   type IBookInfo,
 } from '../../common/interfaces/api/book.info';
 import { normalizeString } from '../utils/normalizeString';
-import { removeSymbolsExceptNumbers } from '../utils/getNumbersFromString';
+import { normalizeIsbn } from '../utils/isbn.util';
+import { phoneticSimilarity, toPhoneticKey } from '../utils/phonetic.util';
 
 export interface CachedCatalogEntry extends IBookInfo {
   updatedAt: string;
+}
+
+export interface LocalIsbnLookupResult {
+  fresh: IBookInfo[];
+  all: IBookInfo[];
+  resolvedTitle?: string;
+}
+
+export interface LocalMatchMetadata {
+  isbn?: string;
+  title?: string;
+  books: IBookInfo[];
+}
+
+interface TrgmBookIdRow {
+  id: number;
+  sim: number;
 }
 
 const FORMAT_TITLE_TO_CODE: Record<string, FormatType> = {
@@ -98,7 +117,7 @@ export class CatalogCacheService {
         store: b.store,
         available: b.available ?? true,
         format: b.format || 1,
-        isbn: b.isbn ? removeSymbolsExceptNumbers(b.isbn) || b.isbn : null,
+        isbn: normalizeIsbn(b.isbn),
         publisher: b.publisher ?? null,
         updatedAt: b.cachedAt ?? nowIso,
       }));
@@ -118,20 +137,16 @@ export class CatalogCacheService {
       }
 
       const isbnGroups = new Map<string, CachedCatalogEntry[]>();
-      if (isbn) {
-        const clean = removeSymbolsExceptNumbers(isbn);
-        if (clean.length >= 10) {
-          isbnGroups.set(clean, entries);
-        }
+      const cleanRootIsbn = normalizeIsbn(isbn);
+      if (cleanRootIsbn) {
+        isbnGroups.set(cleanRootIsbn, [...entries]);
       }
       for (const entry of entries) {
-        if (entry.isbn) {
-          const clean = removeSymbolsExceptNumbers(entry.isbn);
-          if (clean.length >= 10) {
-            const list = isbnGroups.get(clean) || [];
-            list.push(entry);
-            isbnGroups.set(clean, list);
-          }
+        const clean = normalizeIsbn(entry.isbn);
+        if (clean) {
+          const list = isbnGroups.get(clean) || [];
+          list.push(entry);
+          isbnGroups.set(clean, list);
         }
       }
 
@@ -161,6 +176,193 @@ export class CatalogCacheService {
       byLink.set(item.link, item);
     }
     return Array.from(byLink.values());
+  }
+
+  /**
+   * Local-first ISBN lookup checking Redis ISBN cache and PostgreSQL Book.isbn index
+   * before any external provider (including Yakaboo) is called.
+   */
+  async findBooksByIsbn(isbn: string): Promise<LocalIsbnLookupResult> {
+    const cleanIsbn = normalizeIsbn(isbn);
+    if (!cleanIsbn) {
+      return { fresh: [], all: [] };
+    }
+
+    const entries: CachedCatalogEntry[] = [];
+    const seenLinks = new Set<string>();
+    const addEntries = (list: CachedCatalogEntry[]) => {
+      for (const item of list) {
+        if (item.link && !seenLinks.has(item.link)) {
+          seenLinks.add(item.link);
+          entries.push(item);
+        }
+      }
+    };
+
+    try {
+      const redisMatches = await this.redisService.getJson<
+        CachedCatalogEntry[]
+      >(this.getIsbnKey(cleanIsbn));
+      if (redisMatches) {
+        addEntries(redisMatches);
+      }
+    } catch (error) {
+      this.logger.warn(
+        `Redis ISBN lookup failed, continuing with DB: ${error instanceof Error ? error.message : String(error)}`,
+      );
+    }
+
+    try {
+      const dbBooks = await this.prisma.book.findMany({
+        where: { isbn: cleanIsbn },
+        include: {
+          store: true,
+          format: true,
+          prices: {
+            orderBy: { recordedAt: 'desc' },
+            take: 1,
+          },
+        },
+        take: 40,
+      });
+
+      if (Array.isArray(dbBooks) && dbBooks.length > 0) {
+        addEntries(this.mapDbBooksToEntries(dbBooks));
+      }
+    } catch (error) {
+      this.logger.warn(
+        `DB ISBN lookup failed: ${error instanceof Error ? error.message : String(error)}`,
+      );
+    }
+
+    const fresh = entries
+      .filter((entry) => this.isFresh(entry.updatedAt))
+      .map((entry) => this.toBookInfo(entry, false));
+    const all = entries.map((entry) =>
+      this.toBookInfo(entry, !this.isFresh(entry.updatedAt)),
+    );
+    const resolvedTitle = all.find((book) => Boolean(book.title))?.title;
+
+    return { fresh, all, resolvedTitle };
+  }
+
+  /**
+   * Resolves local DB metadata (ISBN + canonical title + cached books) for a title/author search
+   * using exact, normalized, phonetic, and pg_trgm similarity matching.
+   */
+  async findLocalMatchMetadata(
+    query: string,
+    author?: string,
+  ): Promise<LocalMatchMetadata> {
+    if (!query || query.trim().length < 2) {
+      return { books: [] };
+    }
+
+    const entries = await this.loadCatalogEntries(query);
+    if (entries.length === 0) {
+      return { books: [] };
+    }
+
+    const queryPhonetic = toPhoneticKey(query);
+    const authorPhonetic = author ? toPhoneticKey(author) : '';
+    const authorTokens = authorPhonetic
+      .split(/\s+/)
+      .filter((token) => token.length >= 3);
+
+    const scored = entries
+      .map((entry) => {
+        const titleSim = phoneticSimilarity(query, entry.title);
+        const titlePhon = toPhoneticKey(entry.title);
+        let score = titleSim;
+
+        if (titlePhon && queryPhonetic) {
+          if (titlePhon === queryPhonetic) {
+            score = 1.0;
+          } else if (
+            queryPhonetic.length >= 4 &&
+            (titlePhon.includes(queryPhonetic) ||
+              queryPhonetic.includes(titlePhon))
+          ) {
+            score = Math.max(score, 0.88);
+          }
+        }
+
+        if (authorTokens.length > 0 && entry.author) {
+          const entryAuthorPhon = toPhoneticKey(entry.author);
+          const matchesAuthor = authorTokens.some(
+            (token) =>
+              entryAuthorPhon.includes(token) ||
+              phoneticSimilarity(token, entryAuthorPhon) >= 0.65,
+          );
+          if (matchesAuthor) {
+            score += 0.2;
+          } else if (score < 0.85) {
+            score -= 0.25;
+          }
+        }
+
+        return { entry, score };
+      })
+      .filter((item) => item.score >= 0.62)
+      .sort((a, b) => b.score - a.score);
+
+    if (scored.length === 0) {
+      return { books: [] };
+    }
+
+    const matchedBooks = scored.map(({ entry }) =>
+      this.toBookInfo(entry, !this.isFresh(entry.updatedAt)),
+    );
+    const isbn =
+      matchedBooks
+        .map((book) => normalizeIsbn(book.isbn))
+        .find((val): val is string => Boolean(val)) ?? undefined;
+    const title = matchedBooks[0]?.title;
+
+    return { isbn, title, books: matchedBooks };
+  }
+
+  /**
+   * Loads local DB books written by a specific author (used for author-only queries).
+   */
+  async findBooksByAuthor(authorName: string): Promise<IBookInfo[]> {
+    const phoneticAuthor = toPhoneticKey(authorName);
+    if (!phoneticAuthor || phoneticAuthor.length < 3) {
+      return [];
+    }
+
+    try {
+      const dbBooks = await this.prisma.book.findMany({
+        where: {
+          OR: [
+            { author: { contains: authorName, mode: 'insensitive' } },
+            { phoneticAuthor: { contains: phoneticAuthor } },
+          ],
+        },
+        include: {
+          store: true,
+          format: true,
+          prices: {
+            orderBy: { recordedAt: 'desc' },
+            take: 1,
+          },
+        },
+        take: 40,
+      });
+
+      if (!Array.isArray(dbBooks) || dbBooks.length === 0) {
+        return [];
+      }
+
+      return this.mapDbBooksToEntries(dbBooks).map((entry) =>
+        this.toBookInfo(entry, !this.isFresh(entry.updatedAt)),
+      );
+    } catch (error) {
+      this.logger.warn(
+        `DB author books lookup failed: ${error instanceof Error ? error.message : String(error)}`,
+      );
+      return [];
+    }
   }
 
   async findFreshBooks(query: string, isbn?: string): Promise<IBookInfo[]> {
@@ -226,11 +428,12 @@ export class CatalogCacheService {
       }
     };
 
-    const cleanIsbn = isbn ? removeSymbolsExceptNumbers(isbn) : '';
+    const cleanIsbn = normalizeIsbn(isbn) ?? '';
     const normalizedQuery = normalizeString(query);
+    const phoneticQuery = toPhoneticKey(query);
 
     try {
-      if (cleanIsbn.length >= 10) {
+      if (cleanIsbn) {
         const byIsbn = await this.redisService.getJson<CachedCatalogEntry[]>(
           this.getIsbnKey(cleanIsbn),
         );
@@ -256,6 +459,7 @@ export class CatalogCacheService {
       const dbBooks = await this.queryDatabaseCatalog(
         normalizedQuery,
         cleanIsbn,
+        phoneticQuery,
       );
       addEntries(dbBooks);
     } catch (error) {
@@ -267,57 +471,20 @@ export class CatalogCacheService {
     return results;
   }
 
-  private async queryDatabaseCatalog(
-    normalizedQuery: string,
-    cleanIsbn: string,
-  ): Promise<CachedCatalogEntry[]> {
-    const orConditions: Record<string, unknown>[] = [];
-    if (cleanIsbn.length >= 10) {
-      orConditions.push({ isbn: cleanIsbn });
-    }
-    if (normalizedQuery.length >= 2) {
-      orConditions.push({
-        normalizedTitle: {
-          contains: normalizedQuery,
-          mode: 'insensitive',
-        },
-      });
-      orConditions.push({
-        title: {
-          contains: normalizedQuery,
-          mode: 'insensitive',
-        },
-      });
-      orConditions.push({
-        query: {
-          query: normalizedQuery,
-        },
-      });
-    }
-
-    if (orConditions.length === 0) {
-      return [];
-    }
-
-    const dbBooks = await this.prisma.book.findMany({
-      where: {
-        OR: orConditions,
-      },
-      include: {
-        store: true,
-        format: true,
-        prices: {
-          orderBy: { recordedAt: 'desc' },
-          take: 1,
-        },
-      },
-      take: 60,
-    });
-
-    if (!Array.isArray(dbBooks)) {
-      return [];
-    }
-
+  private mapDbBooksToEntries(
+    dbBooks: Array<{
+      title: string;
+      author: string | null;
+      link: string;
+      available: boolean;
+      isbn: string | null;
+      publisher: string | null;
+      updatedAt: Date;
+      store?: { title: string } | null;
+      format?: { title: string } | null;
+      prices?: Array<{ price: number; recordedAt: Date }>;
+    }>,
+  ): CachedCatalogEntry[] {
     return dbBooks.map((book) => {
       const latestPrice = book.prices?.[0];
       const updatedAt = (
@@ -339,5 +506,123 @@ export class CatalogCacheService {
         updatedAt,
       };
     });
+  }
+
+  private async queryDatabaseCatalog(
+    normalizedQuery: string,
+    cleanIsbn: string,
+    phoneticQuery: string,
+  ): Promise<CachedCatalogEntry[]> {
+    const orConditions: Record<string, unknown>[] = [];
+    if (cleanIsbn) {
+      orConditions.push({ isbn: cleanIsbn });
+    }
+    if (normalizedQuery.length >= 2) {
+      orConditions.push({
+        normalizedTitle: {
+          contains: normalizedQuery,
+          mode: 'insensitive',
+        },
+      });
+      orConditions.push({
+        title: {
+          contains: normalizedQuery,
+          mode: 'insensitive',
+        },
+      });
+      orConditions.push({
+        query: {
+          query: normalizedQuery,
+        },
+      });
+    }
+    if (phoneticQuery.length >= 3) {
+      orConditions.push({
+        phoneticTitle: {
+          contains: phoneticQuery,
+        },
+      });
+    }
+
+    const entries: CachedCatalogEntry[] = [];
+    const seenLinks = new Set<string>();
+    const addEntries = (list: CachedCatalogEntry[]) => {
+      for (const item of list) {
+        if (item.link && !seenLinks.has(item.link)) {
+          seenLinks.add(item.link);
+          entries.push(item);
+        }
+      }
+    };
+
+    if (orConditions.length > 0) {
+      const dbBooks = await this.prisma.book.findMany({
+        where: {
+          OR: orConditions,
+        },
+        include: {
+          store: true,
+          format: true,
+          prices: {
+            orderBy: { recordedAt: 'desc' },
+            take: 1,
+          },
+        },
+        take: 60,
+      });
+
+      if (Array.isArray(dbBooks) && dbBooks.length > 0) {
+        addEntries(this.mapDbBooksToEntries(dbBooks));
+      }
+    }
+
+    // Phonetic & trigram similarity lookup via pg_trgm (parameterized Prisma.sql)
+    if (phoneticQuery.length >= 3 || normalizedQuery.length >= 3) {
+      try {
+        const rows = await this.prisma.$queryRaw<TrgmBookIdRow[]>(Prisma.sql`
+          SELECT
+            "id",
+            GREATEST(
+              COALESCE(similarity("phoneticTitle", ${phoneticQuery}), 0),
+              COALESCE(similarity("normalizedTitle", ${normalizedQuery}), 0)
+            ) AS sim
+          FROM "Book"
+          WHERE ("phoneticTitle" IS NOT NULL AND similarity("phoneticTitle", ${phoneticQuery}) >= 0.45)
+             OR ("normalizedTitle" IS NOT NULL AND similarity("normalizedTitle", ${normalizedQuery}) >= 0.45)
+          ORDER BY sim DESC
+          LIMIT 30
+        `);
+
+        const matchedIds = Array.isArray(rows)
+          ? rows
+              .map((row) => Number(row.id))
+              .filter((id) => Number.isInteger(id) && id > 0)
+          : [];
+
+        if (matchedIds.length > 0) {
+          const trgmBooks = await this.prisma.book.findMany({
+            where: { id: { in: matchedIds } },
+            include: {
+              store: true,
+              format: true,
+              prices: {
+                orderBy: { recordedAt: 'desc' },
+                take: 1,
+              },
+            },
+          });
+
+          if (Array.isArray(trgmBooks) && trgmBooks.length > 0) {
+            addEntries(this.mapDbBooksToEntries(trgmBooks));
+          }
+        }
+      } catch (error) {
+        this.logger.warn(
+          `Trigram DB catalog lookup skipped: ${error instanceof Error ? error.message : String(error)}`,
+        );
+      }
+    }
+
+    return entries;
   }
 }
