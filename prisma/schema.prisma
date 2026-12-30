@@ -47,15 +47,17 @@ model Store {
 }
 
 model Feedback {
-  id          Int                 @id @default(autoincrement())
-  user        User                @relation(fields: [userId], references: [id])
-  userId      BigInt
-  type        FeedbackType        @default(CUSTOM) // custom or structured
-  message     String?             // for custom free text
-  category    FeedbackCategory?   @relation(fields: [categoryId], references: [id])
-  categoryId  Int?                // only used if type = STRUCTURED
-  reviewed    Boolean             @default(false)
-  createdAt   DateTime            @default(now())
+  id             Int                 @id @default(autoincrement())
+  user           User                @relation(fields: [userId], references: [id])
+  userId         BigInt
+  type           FeedbackType        @default(CUSTOM) // custom or structured
+  message        String?             // for custom free text
+  category       FeedbackCategory?   @relation(fields: [categoryId], references: [id])
+  categoryId     Int?                // only used if type = STRUCTURED
+  reviewed       Boolean             @default(false)
+  adminReplyText String?
+  repliedAt      DateTime?
+  createdAt      DateTime            @default(now())
 
   @@index([reviewed, createdAt])
   @@index([createdAt])
