@@ -193,21 +193,30 @@ export class AuthorCatalogService {
   constructor(private readonly prisma: PrismaService) {}
 
   /**
-   * Harvests canonical authors and aliases from scraped books into the local Author catalog.
+   * Harvests canonical authors and aliases from scraped books into the local Author catalog,
+   * and links BookAuthor join rows when book IDs are provided.
    * Non-fatal by design: DB errors are logged and swallowed so search never fails.
    */
   async harvestAuthorsFromBooks(
-    books: Array<{ author?: string | null }>,
+    books: Array<{ id?: number; author?: string | null }>,
   ): Promise<number> {
     if (!Array.isArray(books) || books.length === 0) {
       return 0;
     }
 
     const deduped = new Map<string, ExtractedAuthorRecord>();
+    const bookIdsByAuthorNorm = new Map<string, Set<number>>();
+
     for (const book of books) {
       for (const record of extractAuthorVariants(book.author)) {
         if (!deduped.has(record.normalizedName)) {
           deduped.set(record.normalizedName, record);
+        }
+        if (typeof book.id === 'number' && book.id > 0) {
+          const ids =
+            bookIdsByAuthorNorm.get(record.normalizedName) ?? new Set();
+          ids.add(book.id);
+          bookIdsByAuthorNorm.set(record.normalizedName, ids);
         }
       }
     }
@@ -220,24 +229,40 @@ export class AuthorCatalogService {
 
     for (const record of deduped.values()) {
       try {
-        const author = await this.prisma.author.upsert({
-          where: { canonicalName: record.canonicalName },
-          update: {
-            normalizedName: record.normalizedName,
-            phoneticKey: record.phoneticKey,
-          },
-          create: {
-            canonicalName: record.canonicalName,
-            normalizedName: record.normalizedName,
-            phoneticKey: record.phoneticKey,
-          },
-        });
+        // Respect previously merged authors: if this normalizedName already exists as an alias,
+        // attach to that canonical author instead of recreating a duplicate author row.
+        let authorId: number | null = null;
+        if (typeof this.prisma.authorAlias?.findFirst === 'function') {
+          const existingAlias = await this.prisma.authorAlias.findFirst({
+            where: { normalizedName: record.normalizedName },
+            select: { authorId: true },
+          });
+          if (existingAlias?.authorId) {
+            authorId = existingAlias.authorId;
+          }
+        }
+
+        if (authorId === null) {
+          const author = await this.prisma.author.upsert({
+            where: { canonicalName: record.canonicalName },
+            update: {
+              normalizedName: record.normalizedName,
+              phoneticKey: record.phoneticKey,
+            },
+            create: {
+              canonicalName: record.canonicalName,
+              normalizedName: record.normalizedName,
+              phoneticKey: record.phoneticKey,
+            },
+          });
+          authorId = author.id;
+        }
 
         for (const alias of record.aliases) {
           await this.prisma.authorAlias.upsert({
             where: {
               authorId_normalizedName: {
-                authorId: author.id,
+                authorId,
                 normalizedName: alias.normalizedName,
               },
             },
@@ -246,12 +271,35 @@ export class AuthorCatalogService {
               phoneticKey: alias.phoneticKey,
             },
             create: {
-              authorId: author.id,
+              authorId,
               alias: alias.alias,
               normalizedName: alias.normalizedName,
               phoneticKey: alias.phoneticKey,
             },
           });
+        }
+
+        const linkedBookIds = bookIdsByAuthorNorm.get(record.normalizedName);
+        if (
+          linkedBookIds &&
+          linkedBookIds.size > 0 &&
+          typeof this.prisma.bookAuthor?.upsert === 'function'
+        ) {
+          for (const bookId of linkedBookIds) {
+            await this.prisma.bookAuthor.upsert({
+              where: {
+                bookId_authorId: {
+                  bookId,
+                  authorId,
+                },
+              },
+              update: {},
+              create: {
+                bookId,
+                authorId,
+              },
+            });
+          }
         }
 
         harvested += 1;

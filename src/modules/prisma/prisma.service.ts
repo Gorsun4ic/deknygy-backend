@@ -28,6 +28,7 @@ const PRISMA_MODELS = new Set([
   'broadcastJob',
   'author',
   'authorAlias',
+  'bookAuthor',
   'searchSynonym',
 ]);
 

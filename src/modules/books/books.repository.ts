@@ -31,9 +31,10 @@ export class BooksRepository {
     return newQuery.id;
   }
 
-  async saveBooks(unifiedBooks: IBookInfo[], queryId: number) {
+  async saveBooks(unifiedBooks: IBookInfo[], queryId?: number | null) {
     const savedBooks: Book[] = [];
-    const liveBooksToHarvest: IBookInfo[] = [];
+    const liveBooksToHarvest: Array<{ id?: number; author?: string | null }> =
+      [];
     const formatNames: Record<number, string> = {
       1: 'Physical',
       2: 'E-book',
@@ -44,8 +45,6 @@ export class BooksRepository {
       if (book.isCachedPrice) {
         continue;
       }
-
-      liveBooksToHarvest.push(book);
 
       try {
         const storeTitle = book.store;
@@ -101,11 +100,15 @@ export class BooksRepository {
               },
             },
             available: book.available ?? false,
-            query: {
-              connect: {
-                id: queryId,
-              },
-            },
+            ...(typeof queryId === 'number' && queryId > 0
+              ? {
+                  query: {
+                    connect: {
+                      id: queryId,
+                    },
+                  },
+                }
+              : {}),
           },
         });
 
@@ -121,8 +124,13 @@ export class BooksRepository {
         }
 
         savedBooks.push(dbBook);
+        liveBooksToHarvest.push({
+          id: dbBook.id,
+          author: book.author ?? dbBook.author,
+        });
       } catch (error) {
         this.logger.error(`Failed to save book with link: ${book.link}`, error);
+        liveBooksToHarvest.push({ author: book.author });
       }
     }
 

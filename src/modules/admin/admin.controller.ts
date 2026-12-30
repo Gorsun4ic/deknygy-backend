@@ -45,6 +45,15 @@ import {
   type BroadcastSendAcceptedResponse,
 } from './services/admin-broadcast.service';
 import {
+  AdminCatalogService,
+  type CatalogAuthorAliasesUpdateResponse,
+  type CatalogAuthorDetailResponse,
+  type CatalogAuthorMergeResponse,
+  type CatalogBookDetailResponse,
+  type CatalogBookRefreshResponse,
+  type CatalogSearchResponse,
+} from './services/admin-catalog.service';
+import {
   AdminFeedbackService,
   type AdminFeedbackItem,
   type AdminFeedbackListResponse,
@@ -71,6 +80,7 @@ export class AdminController {
     private readonly usersService: AdminUsersService,
     @Optional() private readonly booksService?: BooksService,
     @Optional() private readonly synonymsService?: SearchSynonymsService,
+    @Optional() private readonly catalogService?: AdminCatalogService,
   ) {}
 
   @Get('health')
@@ -283,5 +293,93 @@ export class AdminController {
     @Param('job_id') jobId: string,
   ): Promise<BroadcastJobResponse> {
     return this.broadcastService.getJob(jobId);
+  }
+
+  @Get('catalog/search')
+  async searchCatalog(
+    @Query('q') q?: string,
+    @Query('type') type?: string,
+    @Query('filter') filter?: string,
+    @Query('page') page?: string,
+    @Query('limit') limit?: string,
+  ): Promise<CatalogSearchResponse> {
+    if (!this.catalogService) {
+      throw new ServiceUnavailableException('Catalog service is unavailable');
+    }
+    const params = this.catalogService.parseSearchQuery({
+      q,
+      type,
+      filter,
+      page,
+      limit,
+    });
+    return this.catalogService.searchCatalog(params);
+  }
+
+  @Get('catalog/books/:id')
+  async getCatalogBook(
+    @Param('id') id: string,
+  ): Promise<CatalogBookDetailResponse> {
+    if (!this.catalogService) {
+      throw new ServiceUnavailableException('Catalog service is unavailable');
+    }
+    return this.catalogService.getBookDetail(id);
+  }
+
+  @Post('catalog/books/:id/refresh')
+  @HttpCode(HttpStatus.OK)
+  async refreshCatalogBook(
+    @Param('id') id: string,
+  ): Promise<CatalogBookRefreshResponse> {
+    if (!this.catalogService) {
+      throw new ServiceUnavailableException('Catalog service is unavailable');
+    }
+    return this.catalogService.refreshBook(id);
+  }
+
+  @Post('catalog/authors/merge')
+  @HttpCode(HttpStatus.OK)
+  async mergeCatalogAuthors(
+    @Body()
+    body?: {
+      source_author_id?: unknown;
+      target_author_id?: unknown;
+    },
+  ): Promise<CatalogAuthorMergeResponse> {
+    if (!this.catalogService) {
+      throw new ServiceUnavailableException('Catalog service is unavailable');
+    }
+    return this.catalogService.mergeAuthors(
+      body?.source_author_id,
+      body?.target_author_id,
+    );
+  }
+
+  @Get('catalog/authors/:id')
+  async getCatalogAuthor(
+    @Param('id') id: string,
+    @Query('page') page?: string,
+    @Query('limit') limit?: string,
+  ): Promise<CatalogAuthorDetailResponse> {
+    if (!this.catalogService) {
+      throw new ServiceUnavailableException('Catalog service is unavailable');
+    }
+    const pagination = this.catalogService.parseAuthorDetailQuery({
+      page,
+      limit,
+    });
+    return this.catalogService.getAuthorDetail(id, pagination);
+  }
+
+  @Post('catalog/authors/:id/aliases')
+  @HttpCode(HttpStatus.OK)
+  async addCatalogAuthorAlias(
+    @Param('id') id: string,
+    @Body() body?: { alias?: unknown },
+  ): Promise<CatalogAuthorAliasesUpdateResponse> {
+    if (!this.catalogService) {
+      throw new ServiceUnavailableException('Catalog service is unavailable');
+    }
+    return this.catalogService.addAuthorAlias(id, body?.alias);
   }
 }
