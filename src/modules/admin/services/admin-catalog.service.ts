@@ -21,7 +21,15 @@ import { normalizeString } from '../../books/utils/normalizeString';
 import { matchBooksPhonetically } from '../../books/utils/phonetic-matching.util';
 import { toPhoneticKey } from '../../books/utils/phonetic.util';
 import { type IBookInfo } from '../../common/interfaces/api/book.info';
+import { randomUUID } from 'crypto';
 import { PrismaService } from '../../prisma/prisma.service';
+import { RedisService } from '../../redis/redis.service';
+import {
+  runAuthorBackfill,
+  type AuthorBackfillPhase,
+  type AuthorBackfillStats,
+  type BackfillPrismaClient,
+} from '../../../scripts/backfill-authors';
 
 export type CatalogSearchType = 'all' | 'books' | 'authors';
 export type CatalogBookFilter =
@@ -161,6 +169,41 @@ export interface CatalogAuthorMergeResponse {
   moved_books_count: number;
 }
 
+export type CacheClearScope = 'search' | 'catalog' | 'all';
+export type BackfillJobStatus = 'idle' | 'running' | 'completed' | 'failed';
+
+export interface AuthorBackfillJobState {
+  job_id: string | null;
+  status: BackfillJobStatus;
+  already_running?: boolean;
+  phase: AuthorBackfillPhase | 'idle';
+  include_search_logs: boolean;
+  clear_cache: boolean;
+  started_at: string | null;
+  finished_at: string | null;
+  cache_keys_cleared: number;
+  error: string | null;
+  stats: AuthorBackfillStats;
+}
+
+export interface AuthorBackfillCatalogCounts {
+  total_books: number;
+  books_with_author: number;
+  total_authors: number;
+  total_aliases: number;
+  total_book_author_links: number;
+}
+
+export interface AuthorBackfillStatusResponse extends AuthorBackfillJobState {
+  catalog_counts: AuthorBackfillCatalogCounts;
+}
+
+export interface AdminCacheClearResponse {
+  ok: true;
+  scope: CacheClearScope;
+  keys_cleared: number;
+}
+
 interface HydratableBookRow {
   id: number;
   title: string;
@@ -215,6 +258,24 @@ const VALID_AUTHOR_SORTS = new Set<AuthorDirectorySort>([
   'name',
   'created_at',
 ]);
+
+const CACHE_SCOPE_PREFIXES: Record<CacheClearScope, string[]> = {
+  search: ['search:'],
+  catalog: ['catalog:'],
+  all: ['search:', 'catalog:'],
+};
+
+function createEmptyBackfillStats(): AuthorBackfillStats {
+  return {
+    search_logs_scanned: 0,
+    books_recovered_from_logs: 0,
+    books_scanned: 0,
+    books_updated: 0,
+    authors_created: 0,
+    aliases_created: 0,
+    links_created: 0,
+  };
+}
 
 function escapeLikePattern(value: string): string {
   return value.replace(/[\\%_]/g, (char) => `\\${char}`);
@@ -373,6 +434,8 @@ function hasSearchByIsbn(
 @Injectable()
 export class AdminCatalogService {
   private readonly logger = new Logger(AdminCatalogService.name);
+  private backfillJob: AuthorBackfillJobState | null = null;
+  private activeBackfillPromise: Promise<void> | null = null;
 
   constructor(
     private readonly prisma: PrismaService,
@@ -381,6 +444,7 @@ export class AdminCatalogService {
     @Optional() private readonly booksRepository?: BooksRepository,
     @Optional() private readonly catalogCache?: CatalogCacheService,
     @Optional() private readonly circuitBreaker?: StoreCircuitBreakerService,
+    @Optional() private readonly redisService?: RedisService,
   ) {}
 
   getPriceOutlierMax(): number {
@@ -1720,5 +1784,254 @@ export class AdminCatalogService {
         moved_books_count: booksToMove.length,
       };
     });
+  }
+
+  private cloneBackfillJobState(
+    job: AuthorBackfillJobState,
+  ): AuthorBackfillJobState {
+    return {
+      ...job,
+      stats: { ...job.stats },
+    };
+  }
+
+  parseCacheClearScope(rawScope?: unknown): CacheClearScope {
+    if (rawScope === undefined || rawScope === null || rawScope === '') {
+      return 'search';
+    }
+    if (typeof rawScope !== 'string') {
+      throw new BadRequestException(
+        'Field "scope" must be one of: search, catalog, all',
+      );
+    }
+    const normalized = rawScope.trim().toLowerCase();
+    if (
+      normalized !== 'search' &&
+      normalized !== 'catalog' &&
+      normalized !== 'all'
+    ) {
+      throw new BadRequestException(
+        'Field "scope" must be one of: search, catalog, all',
+      );
+    }
+    return normalized;
+  }
+
+  async clearSearchCache(
+    rawScope?: unknown,
+  ): Promise<AdminCacheClearResponse> {
+    const scope = this.parseCacheClearScope(rawScope);
+    const prefixes = CACHE_SCOPE_PREFIXES[scope];
+
+    let keysCleared = 0;
+    if (
+      this.redisService &&
+      typeof this.redisService.deleteByPrefix === 'function'
+    ) {
+      for (const prefix of prefixes) {
+        keysCleared += await this.redisService.deleteByPrefix(prefix);
+      }
+    }
+
+    this.logger.log(
+      `[ADMIN CACHE CLEAR] scope=${scope}, keys_cleared=${keysCleared}`,
+    );
+
+    return {
+      ok: true,
+      scope,
+      keys_cleared: keysCleared,
+    };
+  }
+
+  parseBackfillOptions(raw?: {
+    include_search_logs?: unknown;
+    clear_cache?: unknown;
+  }): { includeSearchLogs: boolean; clearCache: boolean } {
+    let includeSearchLogs = true;
+    let clearCache = true;
+
+    if (
+      raw?.include_search_logs !== undefined &&
+      raw?.include_search_logs !== null
+    ) {
+      if (typeof raw.include_search_logs !== 'boolean') {
+        throw new BadRequestException(
+          'Field "include_search_logs" must be a boolean',
+        );
+      }
+      includeSearchLogs = raw.include_search_logs;
+    }
+
+    if (raw?.clear_cache !== undefined && raw?.clear_cache !== null) {
+      if (typeof raw.clear_cache !== 'boolean') {
+        throw new BadRequestException('Field "clear_cache" must be a boolean');
+      }
+      clearCache = raw.clear_cache;
+    }
+
+    return { includeSearchLogs, clearCache };
+  }
+
+  startAuthorBackfill(rawOptions?: {
+    include_search_logs?: unknown;
+    clear_cache?: unknown;
+  }): AuthorBackfillJobState {
+    const { includeSearchLogs, clearCache } =
+      this.parseBackfillOptions(rawOptions);
+
+    if (this.backfillJob && this.backfillJob.status === 'running') {
+      return {
+        ...this.cloneBackfillJobState(this.backfillJob),
+        already_running: true,
+      };
+    }
+
+    const jobId = `backfill-${Date.now()}-${randomUUID().slice(0, 8)}`;
+    const job: AuthorBackfillJobState = {
+      job_id: jobId,
+      status: 'running',
+      already_running: false,
+      phase: includeSearchLogs ? 'search_logs' : 'books',
+      include_search_logs: includeSearchLogs,
+      clear_cache: clearCache,
+      started_at: new Date().toISOString(),
+      finished_at: null,
+      cache_keys_cleared: 0,
+      error: null,
+      stats: createEmptyBackfillStats(),
+    };
+
+    this.backfillJob = job;
+    this.activeBackfillPromise = this.runBackgroundAuthorBackfill(job);
+
+    return this.cloneBackfillJobState(job);
+  }
+
+  private async runBackgroundAuthorBackfill(
+    job: AuthorBackfillJobState,
+  ): Promise<void> {
+    try {
+      const finalStats = await runAuthorBackfill(
+        this.prisma as unknown as BackfillPrismaClient,
+        {
+          includeSearchLogs: job.include_search_logs,
+          onProgress: (phase, stats) => {
+            job.phase = phase;
+            job.stats = { ...stats };
+          },
+          logger: (msg) => this.logger.log(msg),
+        },
+      );
+
+      job.stats = { ...finalStats };
+
+      if (job.clear_cache) {
+        try {
+          const cleared = await this.clearSearchCache('all');
+          job.cache_keys_cleared = cleared.keys_cleared;
+        } catch (cacheError) {
+          this.logger.warn(
+            `[ADMIN BACKFILL] Completed DB backfill but failed to clear Redis cache: ${cacheError instanceof Error ? cacheError.message : String(cacheError)}`,
+          );
+        }
+      }
+
+      job.phase = 'completed';
+      job.status = 'completed';
+      job.finished_at = new Date().toISOString();
+    } catch (error) {
+      const message =
+        error instanceof Error ? error.message : String(error ?? 'Unknown error');
+      this.logger.error(`[ADMIN BACKFILL] Job ${job.job_id} failed: ${message}`);
+      job.status = 'failed';
+      job.error = message.slice(0, 500);
+      job.finished_at = new Date().toISOString();
+    } finally {
+      this.activeBackfillPromise = null;
+    }
+  }
+
+  async waitForActiveBackfill(): Promise<void> {
+    if (this.activeBackfillPromise) {
+      await this.activeBackfillPromise;
+    }
+  }
+
+  async getAuthorBackfillStatus(): Promise<AuthorBackfillStatusResponse> {
+    const safeCount = async (fn: (() => Promise<number>) | undefined) => {
+      if (typeof fn !== 'function') return 0;
+      try {
+        const res = await fn();
+        return Number.isFinite(res) ? res : 0;
+      } catch {
+        return 0;
+      }
+    };
+
+    const [
+      totalBooks,
+      booksWithAuthor,
+      totalAuthors,
+      totalAliases,
+      totalBookAuthorLinks,
+    ] = await Promise.all([
+      safeCount(
+        typeof this.prisma.book?.count === 'function'
+          ? () => this.prisma.book.count()
+          : undefined,
+      ),
+      safeCount(
+        typeof this.prisma.book?.count === 'function'
+          ? () =>
+              this.prisma.book.count({
+                where: {
+                  AND: [{ author: { not: null } }, { author: { not: '' } }],
+                },
+              })
+          : undefined,
+      ),
+      safeCount(
+        typeof this.prisma.author?.count === 'function'
+          ? () => this.prisma.author.count()
+          : undefined,
+      ),
+      safeCount(
+        typeof this.prisma.authorAlias?.count === 'function'
+          ? () => this.prisma.authorAlias.count()
+          : undefined,
+      ),
+      safeCount(
+        typeof this.prisma.bookAuthor?.count === 'function'
+          ? () => this.prisma.bookAuthor.count()
+          : undefined,
+      ),
+    ]);
+
+    const baseState: AuthorBackfillJobState = this.backfillJob
+      ? this.cloneBackfillJobState(this.backfillJob)
+      : {
+          job_id: null,
+          status: 'idle',
+          phase: 'idle',
+          include_search_logs: true,
+          clear_cache: true,
+          started_at: null,
+          finished_at: null,
+          cache_keys_cleared: 0,
+          error: null,
+          stats: createEmptyBackfillStats(),
+        };
+
+    return {
+      ...baseState,
+      catalog_counts: {
+        total_books: totalBooks,
+        books_with_author: booksWithAuthor,
+        total_authors: totalAuthors,
+        total_aliases: totalAliases,
+        total_book_author_links: totalBookAuthorLinks,
+      },
+    };
   }
 }

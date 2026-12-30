@@ -107,6 +107,49 @@ export class RedisService implements OnModuleInit, OnModuleDestroy {
   }
 
   /**
+   * Safely deletes all keys matching a prefix using non-blocking cursor SCAN + DEL
+   * (never uses blocking KEYS *). Also supports the in-memory fallback store.
+   */
+  async deleteByPrefix(prefix: string): Promise<number> {
+    if (!prefix || typeof prefix !== 'string') {
+      return 0;
+    }
+
+    if (this.useMemoryFallback || !this.client) {
+      let deleted = 0;
+      for (const key of Array.from(this.memoryStore.keys())) {
+        if (key.startsWith(prefix)) {
+          this.memoryStore.delete(key);
+          deleted += 1;
+        }
+      }
+      return deleted;
+    }
+
+    let cursor = '0';
+    let totalDeleted = 0;
+    const matchPattern = `${prefix}*`;
+
+    do {
+      const [nextCursor, keys] = await this.client.scan(
+        cursor,
+        'MATCH',
+        matchPattern,
+        'COUNT',
+        200,
+      );
+      cursor = nextCursor;
+
+      if (Array.isArray(keys) && keys.length > 0) {
+        const deleted = await this.client.del(...keys);
+        totalDeleted += Number(deleted) || 0;
+      }
+    } while (cursor !== '0');
+
+    return totalDeleted;
+  }
+
+  /**
    * Rate limiting using sliding window algorithm
    * @param key - Unique identifier for the rate limit (e.g., user ID)
    * @param limit - Maximum number of requests allowed
