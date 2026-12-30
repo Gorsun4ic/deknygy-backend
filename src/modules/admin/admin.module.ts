@@ -9,6 +9,7 @@ import { AdminExceptionFilter } from './filters/admin-exception.filter';
 import { AdminAuthGuard } from './guards/admin-auth.guard';
 import { AdminAnalyticsService } from './services/admin-analytics.service';
 import { AdminBroadcastService } from './services/admin-broadcast.service';
+import { AdminCatalogService } from './services/admin-catalog.service';
 import { AdminFeedbackService } from './services/admin-feedback.service';
 import { AdminTelegramService } from './services/admin-telegram.service';
 import { AdminUsersService } from './services/admin-users.service';
@@ -30,6 +31,7 @@ import { AdminUsersService } from './services/admin-users.service';
     AdminFeedbackService,
     AdminBroadcastService,
     AdminUsersService,
+    AdminCatalogService,
   ],
   exports: [
     AdminTelegramService,
@@ -37,6 +39,7 @@ import { AdminUsersService } from './services/admin-users.service';
     AdminFeedbackService,
     AdminBroadcastService,
     AdminUsersService,
+    AdminCatalogService,
   ],
 })
 export class AdminModule {}

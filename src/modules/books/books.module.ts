@@ -66,6 +66,7 @@ import { SearchSynonymsService } from './catalog/search-synonyms.service';
   ],
   exports: [
     BooksService,
+    BooksRepository,
     StoreCircuitBreakerService,
     CatalogCacheService,
     AuthorCatalogService,

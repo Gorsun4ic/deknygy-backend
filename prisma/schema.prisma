@@ -27,6 +27,7 @@ model Book {
   prices          BookPrice[]
   cacheLogs       CacheLog[]
   viewedBooks     ViewedBook[]
+  bookAuthors     BookAuthor[]
 
   @@index([storeId])
   @@index([formatId])
@@ -182,6 +183,9 @@ model BookPrice {
   bookId     Int
   price      Float
   recordedAt DateTime @default(now())
+
+  @@index([bookId, recordedAt])
+  @@index([price])
 }
 
 model CacheLog {
@@ -251,9 +255,21 @@ model Author {
   createdAt      DateTime      @default(now())
   updatedAt      DateTime      @default(now()) @updatedAt
   aliases        AuthorAlias[]
+  bookAuthors    BookAuthor[]
 
   @@index([normalizedName])
   @@index([phoneticKey])
+}
+
+model BookAuthor {
+  bookId    Int
+  authorId  Int
+  createdAt DateTime @default(now())
+  book      Book     @relation(fields: [bookId], references: [id], onDelete: Cascade)
+  author    Author   @relation(fields: [authorId], references: [id], onDelete: Cascade)
+
+  @@id([bookId, authorId])
+  @@index([authorId])
 }
 
 model AuthorAlias {
