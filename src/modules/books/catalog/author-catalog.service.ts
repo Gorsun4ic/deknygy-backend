@@ -242,6 +242,19 @@ export class AuthorCatalogService {
           }
         }
 
+        if (
+          authorId === null &&
+          typeof this.prisma.author?.findFirst === 'function'
+        ) {
+          const existingAuthor = await this.prisma.author.findFirst({
+            where: { normalizedName: record.normalizedName },
+            select: { id: true },
+          });
+          if (existingAuthor?.id) {
+            authorId = existingAuthor.id;
+          }
+        }
+
         if (authorId === null) {
           const author = await this.prisma.author.upsert({
             where: { canonicalName: record.canonicalName },

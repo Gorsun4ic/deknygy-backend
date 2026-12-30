@@ -245,7 +245,7 @@ describe('Admin Authors Directory & Search-as-User (Zero Analytics)', () => {
         queryRaw.mock.calls[3] as [{ strings: string[]; values: unknown[] }]
       )[0];
       expect(nameOrderSql.strings.join(' ')).toContain(
-        'ORDER BY LOWER(a."canonicalName") ASC',
+        'ORDER BY a."normalizedName" ASC',
       );
       expect(nameOrderSql.strings.join(' ')).not.toContain('similarity(');
       expect(nameOrderSql.values).toContain('%Коцюб\\%\\_test%');

@@ -18,6 +18,7 @@ export interface LocalIsbnLookupResult {
   fresh: IBookInfo[];
   all: IBookInfo[];
   resolvedTitle?: string;
+  resolvedAuthor?: string;
 }
 
 export interface LocalMatchMetadata {
@@ -241,9 +242,14 @@ export class CatalogCacheService {
     const all = entries.map((entry) =>
       this.toBookInfo(entry, !this.isFresh(entry.updatedAt)),
     );
-    const resolvedTitle = all.find((book) => Boolean(book.title))?.title;
+    const resolvedTitle = all.find((book) =>
+      Boolean(book.title?.trim()),
+    )?.title;
+    const resolvedAuthor =
+      all.find((book) => Boolean(book.author && book.author.trim()))?.author ??
+      undefined;
 
-    return { fresh, all, resolvedTitle };
+    return { fresh, all, resolvedTitle, resolvedAuthor };
   }
 
   /**

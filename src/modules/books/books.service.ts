@@ -47,6 +47,7 @@ import { SearchSynonymsService } from './catalog/search-synonyms.service';
 import { QueryNormalizer } from './utils/query-normalizer';
 import { matchBooksPhonetically } from './utils/phonetic-matching.util';
 import { toPhoneticKey } from './utils/phonetic.util';
+import { normalizeIsbn } from './utils/isbn.util';
 
 export interface SearchDebugStoreTrace {
   store_name: string;
@@ -101,6 +102,12 @@ export interface ExecuteSearchOptions {
 interface ExecuteSearchWithMetaResult {
   results: IBookGroupResult[];
   normalizedQuery: string;
+}
+
+interface IsbnOfferCandidate {
+  book: IBookInfo;
+  priority: number;
+  isLive: boolean;
 }
 
 @Injectable()
@@ -232,6 +239,161 @@ export class BooksService {
     }
 
     return [...liveResultsByStore, uniqueFallback];
+  }
+
+  private matchesStoreName(
+    bookStore: string | null | undefined,
+    apiCallName: string,
+  ): boolean {
+    const storeLower = (bookStore || '').trim().toLowerCase();
+    const targetLower = apiCallName.trim().toLowerCase();
+    if (!storeLower || !targetLower) {
+      return false;
+    }
+    return (
+      storeLower === targetLower ||
+      storeLower.includes(targetLower) ||
+      targetLower.includes(storeLower)
+    );
+  }
+
+  private canonicalizeOfferUrl(url: string | null | undefined): string {
+    if (!url || typeof url !== 'string') {
+      return '';
+    }
+    const trimmed = url.trim();
+    if (!trimmed) {
+      return '';
+    }
+    try {
+      const parsed = new URL(trimmed);
+      const keysToRemove: string[] = [];
+      parsed.searchParams.forEach((_value, key) => {
+        const lower = key.toLowerCase();
+        if (
+          lower.startsWith('utm_') ||
+          lower === 'fbclid' ||
+          lower === 'gclid' ||
+          lower === 'yclid' ||
+          lower === 'ref'
+        ) {
+          keysToRemove.push(key);
+        }
+      });
+      for (const key of keysToRemove) {
+        parsed.searchParams.delete(key);
+      }
+      const normalizedPath = parsed.pathname.replace(/\/+$/, '') || '/';
+      const query = parsed.searchParams.toString();
+      return `${parsed.protocol.toLowerCase()}//${parsed.host.toLowerCase()}${normalizedPath}${query ? `?${query}` : ''}`;
+    } catch {
+      return trimmed.replace(/\/+$/, '').toLowerCase();
+    }
+  }
+
+  private async callSingleStoreWithTimeout(
+    call: ApiCall,
+    query: string,
+    timeout: number = API_TIMEOUT,
+  ): Promise<{ books: IBookInfo[]; ok: boolean }> {
+    if (!this.circuitBreaker.canRequest(call.name)) {
+      this.logger.warn(`Skipping [${call.name}] API — circuit breaker is OPEN`);
+      return { books: [], ok: false };
+    }
+
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const timeoutPromise = new Promise<never>((_, reject) => {
+      timer = setTimeout(
+        () =>
+          reject(new Error(`${call.name} API timed out after ${timeout}ms`)),
+        timeout,
+      );
+    });
+
+    try {
+      const result = await Promise.race([
+        call.service.search(query),
+        timeoutPromise,
+      ]);
+      const books = Array.isArray(result) ? result : [];
+      this.circuitBreaker.recordSuccess(call.name);
+      return { books, ok: true };
+    } catch (error) {
+      this.circuitBreaker.recordFailure(call.name, error);
+      this.logger.warn(
+        `Error calling ${call.name} API during ISBN fan-out: ${error instanceof Error ? error.message : String(error)}`,
+      );
+      return { books: [], ok: false };
+    } finally {
+      if (timer) {
+        clearTimeout(timer);
+      }
+    }
+  }
+
+  private dedupeIsbnOffers(
+    candidates: IsbnOfferCandidate[],
+    detectedIsbn: string,
+  ): { books: IBookInfo[]; liveBooks: IBookInfo[] } {
+    const bestByKey = new Map<string, IsbnOfferCandidate>();
+
+    for (const candidate of candidates) {
+      const { book } = candidate;
+      if (!book || !book.link || !book.title) {
+        continue;
+      }
+
+      const bookIsbn = normalizeIsbn(book.isbn);
+      if (bookIsbn && bookIsbn !== detectedIsbn) {
+        continue;
+      }
+
+      const storeKey = (book.store || '').trim().toLowerCase();
+      const urlKey = this.canonicalizeOfferUrl(book.link) || book.link.trim();
+      const dedupeKey = `${storeKey}::${urlKey}`;
+
+      const enriched: IsbnOfferCandidate = {
+        ...candidate,
+        book: {
+          ...book,
+          isbn: bookIsbn ?? detectedIsbn,
+        },
+      };
+
+      const existing = bestByKey.get(dedupeKey);
+      if (!existing) {
+        bestByKey.set(dedupeKey, enriched);
+        continue;
+      }
+
+      const existingExactIsbn =
+        normalizeIsbn(existing.book.isbn) === detectedIsbn;
+      const incomingExactIsbn = bookIsbn === detectedIsbn;
+
+      const shouldReplace =
+        enriched.priority > existing.priority ||
+        (enriched.priority === existing.priority &&
+          ((incomingExactIsbn && !existingExactIsbn) ||
+            (incomingExactIsbn === existingExactIsbn &&
+              enriched.isLive &&
+              !existing.isLive) ||
+            (incomingExactIsbn === existingExactIsbn &&
+              enriched.isLive === existing.isLive &&
+              !enriched.book.isCachedPrice &&
+              Boolean(existing.book.isCachedPrice))));
+
+      if (shouldReplace) {
+        bestByKey.set(dedupeKey, enriched);
+      }
+    }
+
+    const winners = Array.from(bestByKey.values());
+    return {
+      books: winners.map((w) => w.book),
+      liveBooks: winners
+        .filter((w) => w.isLive && !w.book.isCachedPrice)
+        .map((w) => w.book),
+    };
   }
 
   /**
@@ -551,152 +713,381 @@ export class BooksService {
       }
     }
 
-    // 2. Direct ISBN Fast-Path (Local DB & ISBN cache FIRST, skipping Yakaboo on local hit)
+    // 2. Direct ISBN Search Pipeline (Local DB & ISBN cache FIRST -> multi-store fan-out by ISBN + title/author)
     if (probablyIsbn && detectedIsbn) {
       const localIsbn = await this.catalogCache.findBooksByIsbn(detectedIsbn);
-
-      if (localIsbn.fresh.length > 0) {
-        const uniqueLocalFresh = uniqifyBooks(localIsbn.fresh);
-        const groupedLocal = resolveAndGroupBooks(uniqueLocalFresh);
-        if (groupedLocal.length > 0) {
-          this.logger.log(
-            `[LOCAL ISBN HIT] Serving ${uniqueLocalFresh.length} local DB/cache matches for ISBN ${detectedIsbn} (skipping Yakaboo)`,
-          );
-          try {
-            await this.redisService.set(
-              cacheKey,
-              JSON.stringify(groupedLocal),
-              CACHE_TTL,
-            );
-            await this.handleSearchLog(
-              groupedLocal,
-              telegramId,
-              formattedQuery,
-              uniqueLocalFresh,
-              undefined,
-              true,
-              skipAnalytics,
-            );
-          } catch (error) {
-            this.logger.error(
-              `Failed to log local ISBN hit: ${error instanceof Error ? error.message : String(error)}.`,
-              error,
-            );
-          }
-          return { results: groupedLocal, normalizedQuery: formattedQuery };
-        }
-      }
-
-      // If local DB already knows this ISBN (even if prices are stale), use local title
-      // to refresh bookstore prices directly WITHOUT calling Yakaboo ISBN resolver.
+      const resolvedFromLocalDb = localIsbn.all.length > 0;
       let resolvedTitle = localIsbn.resolvedTitle;
-      let combinedResultsByStore: IBookInfo[][] = [];
-      let failedStores: string[] = [];
-      let allStoresFailed = false;
+      let resolvedAuthor = localIsbn.resolvedAuthor;
 
-      if (localIsbn.all.length > 0) {
-        this.logger.log(
-          `[LOCAL ISBN METADATA HIT] Refreshing prices for ISBN ${detectedIsbn} via local metadata (skipping Yakaboo ISBN lookup)`,
+      const exactIsbnCandidates: IsbnOfferCandidate[] = localIsbn.fresh.map(
+        (book) => ({
+          book,
+          priority: 2,
+          isLive: false,
+        }),
+      );
+      const titleMatchedCandidates: IsbnOfferCandidate[] = [];
+      const fallbackCandidates: IsbnOfferCandidate[] = [];
+      const alreadyQueriedByIsbn = new Set<string>();
+      const failedStores: string[] = [];
+      let liveStoresAttempted = 0;
+      let liveStoresSucceeded = 0;
+
+      // 2a. Unknown locally -> resolve canonical {title, author} via Yakaboo + direct store ISBN search in parallel
+      if (!resolvedFromLocalDb) {
+        const nonYakabooCalls = this.apiCalls.filter(
+          (c) => c.name !== 'Yakaboo',
         );
-        const refreshQuery = resolvedTitle || detectedIsbn;
-        const refreshSummary = await callMultipleAPIsWithMeta(
-          refreshQuery,
-          this.apiCalls,
-          API_TIMEOUT,
-          this.circuitBreaker,
-        );
-        combinedResultsByStore = this.mergeWithCachedFallback(
-          refreshSummary.resultsByStore,
-          localIsbn.all,
-        );
-        failedStores = refreshSummary.failedStores;
-        allStoresFailed = refreshSummary.allStoresFailed;
-      } else {
-        // No local DB record for this ISBN yet -> fall back to Yakaboo + direct store ISBN search
         const [yakabooIsbnOutcome, directIsbnSummary] = await Promise.all([
           this.safeYakabooLookup('ISBN', () =>
             this.yakabooApiService.searchByIsbn(detectedIsbn),
           ),
           callMultipleAPIsWithMeta(
             detectedIsbn,
-            this.apiCalls.filter((c) => c.name !== 'Yakaboo'),
+            nonYakabooCalls,
             API_TIMEOUT,
             this.circuitBreaker,
           ),
         ]);
 
+        alreadyQueriedByIsbn.add('Yakaboo');
+        liveStoresAttempted += 1 + nonYakabooCalls.length;
+        if (!yakabooIsbnOutcome.failed) {
+          liveStoresSucceeded += 1;
+        } else {
+          failedStores.push('Yakaboo');
+        }
+        liveStoresSucceeded += directIsbnSummary.healthyStoreCount;
+        failedStores.push(...directIsbnSummary.failedStores);
+
+        const initialIsbnBooks: IBookInfo[] = [...yakabooIsbnOutcome.books];
+        for (const outcome of directIsbnSummary.outcomes) {
+          alreadyQueriedByIsbn.add(outcome.name);
+          if (outcome.books.length > 0) {
+            initialIsbnBooks.push(...outcome.books);
+          }
+        }
+
+        const firstExactBook = initialIsbnBooks.find(
+          (b) => normalizeIsbn(b.isbn) === detectedIsbn && Boolean(b.title),
+        );
+        const firstAnyBook = initialIsbnBooks.find((b) => Boolean(b.title));
         resolvedTitle =
-          yakabooIsbnOutcome.books[0]?.title ||
-          directIsbnSummary.resultsByStore.flat()[0]?.title;
+          firstExactBook?.title ?? firstAnyBook?.title ?? resolvedTitle;
+        resolvedAuthor =
+          firstExactBook?.author ??
+          initialIsbnBooks.find((b) => Boolean(b.author && b.author.trim()))
+            ?.author ??
+          resolvedAuthor;
 
-        combinedResultsByStore = [
-          yakabooIsbnOutcome.books,
-          ...directIsbnSummary.resultsByStore,
-        ];
-        failedStores = [
-          ...(yakabooIsbnOutcome.failed ? ['Yakaboo'] : []),
-          ...directIsbnSummary.failedStores,
-        ];
-        allStoresFailed =
-          yakabooIsbnOutcome.failed && directIsbnSummary.allStoresFailed;
+        const initialNoIsbnBooks: IBookInfo[] = [];
+        for (const book of initialIsbnBooks) {
+          const bookIsbn = normalizeIsbn(book.isbn);
+          if (bookIsbn && bookIsbn !== detectedIsbn) {
+            continue;
+          }
+          if (bookIsbn === detectedIsbn) {
+            exactIsbnCandidates.push({
+              book,
+              priority: 3,
+              isLive: true,
+            });
+          } else {
+            initialNoIsbnBooks.push(book);
+          }
+        }
 
-        if (resolvedTitle) {
-          const titleSearchSummary = await callMultipleAPIsWithMeta(
-            resolvedTitle,
-            this.apiCalls,
-            API_TIMEOUT,
-            this.circuitBreaker,
-          );
-          combinedResultsByStore = titleSearchSummary.resultsByStore;
-          failedStores = titleSearchSummary.failedStores;
-          allStoresFailed = titleSearchSummary.allStoresFailed;
+        if (initialNoIsbnBooks.length > 0) {
+          const verifiedInitial = resolvedTitle
+            ? this.matchBooksWithPhoneticFallback(
+                resolvedTitle,
+                [initialNoIsbnBooks],
+                resolvedAuthor,
+              )
+            : initialNoIsbnBooks;
+          for (const book of verifiedInitial) {
+            titleMatchedCandidates.push({
+              book,
+              priority: 2,
+              isLive: true,
+            });
+          }
         }
       }
 
-      const staleForFailed = await this.catalogCache.findFallbackForStores(
-        resolvedTitle || formattedQuery,
-        failedStores,
+      // 2b. Gather fresh cached offers by resolved title + author (catches stores cached without ISBN)
+      if (resolvedTitle) {
+        const freshTitleBooks =
+          await this.catalogCache.findFreshBooks(resolvedTitle);
+        if (freshTitleBooks.length > 0) {
+          const compatibleFreshTitle = freshTitleBooks.filter((book) => {
+            const bookIsbn = normalizeIsbn(book.isbn);
+            return !bookIsbn || bookIsbn === detectedIsbn;
+          });
+          if (compatibleFreshTitle.length > 0) {
+            const matchedFreshTitle = this.matchBooksWithPhoneticFallback(
+              resolvedTitle,
+              [compatibleFreshTitle],
+              resolvedAuthor,
+            );
+            for (const book of matchedFreshTitle) {
+              titleMatchedCandidates.push({
+                book,
+                priority: 1,
+                isLive: false,
+              });
+            }
+          }
+        }
+      }
+
+      // 2c. Fan out across all enabled bookstores missing a fresh/exact offer.
+      //     When ISBN was resolved from local DB, skip Yakaboo to keep Yakaboo strictly as fallback.
+      const eligibleStores = resolvedFromLocalDb
+        ? this.apiCalls.filter((c) => c.name !== 'Yakaboo')
+        : this.apiCalls;
+
+      const coveredBooks = [
+        ...exactIsbnCandidates.map((c) => c.book),
+        ...titleMatchedCandidates.map((c) => c.book),
+      ];
+
+      const missingStores = eligibleStores.filter(
+        (storeCall) =>
+          !coveredBooks.some((book) =>
+            this.matchesStoreName(book.store, storeCall.name),
+          ),
+      );
+
+      // 2d. For each missing store, try ISBN search first (if not yet queried), then fall back to resolved title
+      if (missingStores.length > 0) {
+        const fanOutResults = await Promise.all(
+          missingStores.map(async (storeCall) => {
+            let storeFailed = false;
+            let storeSucceeded = false;
+            const storeExactMatches: IBookInfo[] = [];
+            const storeVerifiedTitleMatches: IBookInfo[] = [];
+            const storeTitleFallbackRaw: IBookInfo[] = [];
+
+            if (!alreadyQueriedByIsbn.has(storeCall.name)) {
+              const isbnRes = await this.callSingleStoreWithTimeout(
+                storeCall,
+                detectedIsbn,
+              );
+              if (isbnRes.ok) {
+                storeSucceeded = true;
+                const noIsbnFromIsbnQuery: IBookInfo[] = [];
+                for (const book of isbnRes.books) {
+                  const bookIsbn = normalizeIsbn(book.isbn);
+                  if (bookIsbn === detectedIsbn) {
+                    storeExactMatches.push(book);
+                  } else if (!bookIsbn) {
+                    noIsbnFromIsbnQuery.push(book);
+                  }
+                }
+
+                if (
+                  storeExactMatches.length === 0 &&
+                  noIsbnFromIsbnQuery.length > 0
+                ) {
+                  const matchedFromIsbnQuery = resolvedTitle
+                    ? this.matchBooksWithPhoneticFallback(
+                        resolvedTitle,
+                        [noIsbnFromIsbnQuery],
+                        resolvedAuthor,
+                      )
+                    : noIsbnFromIsbnQuery;
+                  storeVerifiedTitleMatches.push(...matchedFromIsbnQuery);
+                }
+              } else {
+                storeFailed = true;
+              }
+            }
+
+            if (
+              storeExactMatches.length === 0 &&
+              storeVerifiedTitleMatches.length === 0 &&
+              resolvedTitle
+            ) {
+              const titleRes = await this.callSingleStoreWithTimeout(
+                storeCall,
+                resolvedTitle,
+              );
+              if (titleRes.ok) {
+                storeSucceeded = true;
+                storeFailed = false;
+                for (const book of titleRes.books) {
+                  const bookIsbn = normalizeIsbn(book.isbn);
+                  if (bookIsbn && bookIsbn !== detectedIsbn) {
+                    continue;
+                  }
+                  if (bookIsbn === detectedIsbn) {
+                    storeExactMatches.push(book);
+                  } else {
+                    storeTitleFallbackRaw.push(book);
+                  }
+                }
+              } else if (!storeSucceeded) {
+                storeFailed = true;
+              }
+            }
+
+            return {
+              storeName: storeCall.name,
+              storeSucceeded,
+              storeFailed,
+              storeExactMatches,
+              storeVerifiedTitleMatches,
+              storeTitleFallbackRaw,
+            };
+          }),
+        );
+
+        const titleFallbackBuckets: IBookInfo[][] = [];
+        for (const res of fanOutResults) {
+          liveStoresAttempted += 1;
+          if (res.storeSucceeded) {
+            liveStoresSucceeded += 1;
+          } else if (res.storeFailed) {
+            failedStores.push(res.storeName);
+          }
+
+          for (const book of res.storeExactMatches) {
+            exactIsbnCandidates.push({
+              book,
+              priority: 3,
+              isLive: true,
+            });
+          }
+
+          for (const book of res.storeVerifiedTitleMatches) {
+            titleMatchedCandidates.push({
+              book,
+              priority: 2,
+              isLive: true,
+            });
+          }
+
+          if (res.storeTitleFallbackRaw.length > 0) {
+            titleFallbackBuckets.push(res.storeTitleFallbackRaw);
+          }
+        }
+
+        if (titleFallbackBuckets.length > 0) {
+          const matchedTitleLive = resolvedTitle
+            ? this.matchBooksWithPhoneticFallback(
+                resolvedTitle,
+                titleFallbackBuckets,
+                resolvedAuthor,
+              )
+            : uniqifyBooks(titleFallbackBuckets.flat());
+
+          for (const book of matchedTitleLive) {
+            const bookIsbn = normalizeIsbn(book.isbn);
+            if (bookIsbn && bookIsbn !== detectedIsbn) {
+              continue;
+            }
+            titleMatchedCandidates.push({
+              book,
+              priority: 1,
+              isLive: true,
+            });
+          }
+        }
+      }
+
+      // 2e. Merge stale cached fallback for failed stores or stale local ISBN rows
+      const uniqueFailedStores = Array.from(new Set(failedStores));
+      const staleForFailed =
+        uniqueFailedStores.length > 0
+          ? await this.catalogCache.findFallbackForStores(
+              resolvedTitle || formattedQuery,
+              uniqueFailedStores,
+              detectedIsbn,
+            )
+          : [];
+
+      for (const book of [...localIsbn.all, ...staleForFailed]) {
+        const bookIsbn = normalizeIsbn(book.isbn);
+        if (bookIsbn && bookIsbn !== detectedIsbn) {
+          continue;
+        }
+        fallbackCandidates.push({
+          book,
+          priority: 0,
+          isLive: false,
+        });
+      }
+
+      // 2f. Deduplicate per (store, canonicalUrl) prioritizing exact ISBN matches & attach known ISBN
+      const deduped = this.dedupeIsbnOffers(
+        [
+          ...exactIsbnCandidates,
+          ...titleMatchedCandidates,
+          ...fallbackCandidates,
+        ],
         detectedIsbn,
       );
-      const mergedByStore = this.mergeWithCachedFallback(
-        combinedResultsByStore,
-        staleForFailed,
-      );
 
-      let fuzzyBooks = resolvedTitle
-        ? this.matchBooksWithPhoneticFallback(resolvedTitle, mergedByStore)
-        : uniqifyBooks(mergedByStore.flat());
+      let finalBooks = deduped.books;
+      const liveBooksToPersist = deduped.liveBooks;
 
-      if (fuzzyBooks.length === 0) {
+      if (finalBooks.length === 0) {
         const anyCached = await this.catalogCache.findAnyCachedBooks(
           formattedQuery,
           detectedIsbn,
         );
         if (anyCached.length > 0) {
-          fuzzyBooks = uniqifyBooks(anyCached);
+          finalBooks = uniqifyBooks(anyCached);
         }
       }
 
       const endTime = Date.now();
-      this.logger.log(`Time taken (ISBN): ${endTime - startTime}ms`);
-
-      await this.saveBooks(
-        fuzzyBooks,
-        queryId,
-        cacheKey,
-        resolvedTitle || formattedQuery,
-        detectedIsbn,
+      this.logger.log(
+        `[ISBN FAN-OUT] ISBN=${detectedIsbn}, local=${resolvedFromLocalDb}, offers=${finalBooks.length}, liveNew=${liveBooksToPersist.length}, elapsed=${endTime - startTime}ms`,
       );
-      const result = resolveAndGroupBooks(fuzzyBooks);
+
+      const allStoresFailed =
+        liveStoresAttempted > 0 &&
+        liveStoresSucceeded === 0 &&
+        finalBooks.length === 0;
+
+      if (liveBooksToPersist.length > 0) {
+        await this.booksRepository.saveBooks(liveBooksToPersist, queryId);
+        await this.catalogCache.indexBooks(
+          liveBooksToPersist,
+          resolvedTitle || formattedQuery,
+          detectedIsbn,
+        );
+      }
+
+      const result = resolveAndGroupBooks(finalBooks);
+      if (result.length > 0) {
+        try {
+          await this.redisService.set(
+            cacheKey,
+            JSON.stringify(result),
+            CACHE_TTL,
+          );
+        } catch (error) {
+          this.logger.warn(
+            `Failed to cache ISBN search result in Redis: ${error instanceof Error ? error.message : String(error)}`,
+          );
+        }
+      }
+
+      const servedFromCache =
+        liveBooksToPersist.length === 0 && finalBooks.length > 0;
 
       try {
         await this.handleSearchLog(
           result,
           telegramId,
           formattedQuery,
-          fuzzyBooks,
+          finalBooks,
           { allFailed: allStoresFailed },
-          false,
+          servedFromCache,
           skipAnalytics,
         );
       } catch (error) {
