@@ -686,7 +686,7 @@ describe('Ops Admin REST API (/api/admin/*)', () => {
         items: [
           {
             id: 12,
-            user_id: 7,
+            user_id: '100200300',
             telegram_id: '100200300',
             username: 'reader_ua',
             message: 'Great bot!',
@@ -697,7 +697,7 @@ describe('Ops Admin REST API (/api/admin/*)', () => {
           },
           {
             id: 11,
-            user_id: 8,
+            user_id: '999888777',
             telegram_id: '999888777',
             username: null,
             message: 'Book not found',
@@ -979,6 +979,98 @@ describe('Ops Admin REST API (/api/admin/*)', () => {
         page: 2,
         limit: 50,
       });
+    });
+
+    it('returns paginated user feedbacks newest-first with reply metadata and allows excluded admin inspection', async () => {
+      const findMany = jest.fn().mockResolvedValue([
+        {
+          id: 22,
+          userId: BigInt(42),
+          message: 'Please add more audio books',
+          reviewed: true,
+          adminReplyText: 'Added to roadmap!',
+          repliedAt: new Date('2026-12-30T10:00:00.000Z'),
+          createdAt: new Date('2026-12-30T09:00:00.000Z'),
+          category: null,
+        },
+        {
+          id: 19,
+          userId: BigInt(42),
+          message: null,
+          reviewed: false,
+          adminReplyText: null,
+          repliedAt: null,
+          createdAt: new Date('2026-12-28T15:30:00.000Z'),
+          category: { key: 'book_not_found', description: 'Book not found' },
+        },
+      ]);
+
+      const mockPrisma = {
+        user: {
+          findUnique: jest.fn().mockResolvedValue({
+            id: BigInt(42),
+            telegramId: BigInt(777001),
+            username: 'admin_tester',
+            firstSeen: new Date('2025-11-01T00:00:00.000Z'),
+            lastActive: new Date('2026-12-30T00:00:00.000Z'),
+          }),
+        },
+        feedback: {
+          findMany,
+          count: jest.fn().mockResolvedValue(4),
+        },
+      } as unknown as PrismaService;
+
+      const telegramService = new AdminTelegramService(
+        { post: jest.fn() } as unknown as HttpService,
+        createMockConfig({ EXCLUDED_USER_IDS: '777001' }),
+      );
+      const service = new AdminUsersService(mockPrisma, telegramService);
+
+      const parsed = service.parseFeedbacksQuery({});
+      expect(parsed).toEqual({ page: 1, limit: 20 });
+
+      const res = await service.getUserFeedbacks('777001', parsed);
+      expect(findMany).toHaveBeenCalledWith(
+        expect.objectContaining({
+          where: { userId: BigInt(42) },
+          orderBy: [{ createdAt: 'desc' }, { id: 'desc' }],
+          skip: 0,
+          take: 20,
+        }),
+      );
+      expect(res).toEqual({
+        total: 4,
+        page: 1,
+        limit: 20,
+        items: [
+          {
+            id: '22',
+            user_id: '777001',
+            message: 'Please add more audio books',
+            reviewed: true,
+            admin_reply_text: 'Added to roadmap!',
+            replied_at: '2026-12-30T10:00:00.000Z',
+            created_at: '2026-12-30T09:00:00.000Z',
+          },
+          {
+            id: '19',
+            user_id: '777001',
+            message: 'Book not found',
+            reviewed: false,
+            admin_reply_text: null,
+            replied_at: null,
+            created_at: '2026-12-28T15:30:00.000Z',
+          },
+        ],
+      });
+
+      expect(() => service.parseFeedbacksQuery({ page: '0' })).toThrow(
+        BadRequestException,
+      );
+      expect(() => service.parseFeedbacksQuery({ limit: '101' })).toThrow(
+        BadRequestException,
+      );
     });
 
     it('sends direct message to user and handles Telegram 403 gracefully', async () => {
@@ -1382,7 +1474,7 @@ describe('Ops Admin REST API (/api/admin/*)', () => {
           listFeedback: jest.fn().mockResolvedValue(feedbackResp),
           updateReviewed: jest.fn().mockResolvedValue({
             id: 1,
-            user_id: 2,
+            user_id: '123',
             telegram_id: '123',
             username: null,
             message: 'ok',
@@ -1413,6 +1505,15 @@ describe('Ops Admin REST API (/api/admin/*)', () => {
           lookupUser: jest.fn().mockResolvedValue(lookupResp),
           parseSearchesQuery: jest.fn().mockReturnValue({ page: 1, limit: 50 }),
           getUserSearches: jest.fn().mockResolvedValue(searchesResp),
+          parseFeedbacksQuery: jest
+            .fn()
+            .mockReturnValue({ page: 1, limit: 20 }),
+          getUserFeedbacks: jest.fn().mockResolvedValue({
+            total: 1,
+            page: 1,
+            limit: 20,
+            items: [],
+          }),
           sendDirectMessage: jest.fn().mockResolvedValue({ ok: true }),
         } as unknown as AdminUsersService,
       );
@@ -1447,6 +1548,12 @@ describe('Ops Admin REST API (/api/admin/*)', () => {
       expect(await controller.getUserSearches('1001', '1', '50')).toEqual(
         searchesResp,
       );
+      expect(await controller.getUserFeedbacks('1001', '1', '20')).toEqual({
+        total: 1,
+        page: 1,
+        limit: 20,
+        items: [],
+      });
       expect(await controller.sendUserMessage('1001', { text: 'Hi!' })).toEqual(
         { ok: true },
       );

@@ -69,6 +69,40 @@ export interface SearchPipelineDebugResponse {
   stores: SearchDebugStoreTrace[];
 }
 
+export interface SearchAsUserOffer {
+  store_name: string;
+  price: number;
+  currency: string;
+  in_stock: boolean;
+  url: string;
+}
+
+export interface SearchAsUserResultItem {
+  id: string | null;
+  title: string;
+  author: string | null;
+  isbn: string | null;
+  min_price: number | null;
+  offers: SearchAsUserOffer[];
+}
+
+export interface SearchAsUserResponse {
+  query: string;
+  normalized_query: string;
+  total_results: number;
+  latency_ms: number;
+  results: SearchAsUserResultItem[];
+}
+
+export interface ExecuteSearchOptions {
+  skipAnalytics?: boolean;
+}
+
+interface ExecuteSearchWithMetaResult {
+  results: IBookGroupResult[];
+  normalizedQuery: string;
+}
+
 @Injectable()
 export class BooksService {
   constructor(
@@ -245,7 +279,7 @@ export class BooksService {
 
   private async saveBooks(
     books: IBookInfo[],
-    queryId: number,
+    queryId: number | null,
     cacheKey: string,
     query?: string,
     isbn?: string,
@@ -316,7 +350,7 @@ export class BooksService {
 
   private async handleRawBooksCache(
     cachedResult: IBookGroupResult[],
-    queryId: number,
+    queryId: number | null,
     cacheKey: string,
     query: string,
   ): Promise<string[]> {
@@ -344,7 +378,12 @@ export class BooksService {
     rawBooks: IBookInfo[] | Array<{ link: string; similarity: number }>,
     upstreamFailure?: { allFailed: boolean; errorMessage?: string },
     servedFromCache: boolean = false,
+    skipAnalytics: boolean = false,
   ) {
+    if (skipAnalytics) {
+      return;
+    }
+
     if (result.length === 0) {
       await this.searchLogService.logUnsuccessfulSearch(
         telegramId,
@@ -418,7 +457,24 @@ export class BooksService {
     telegramId: bigint,
     rawQuery: string,
     isLayoutRetry: boolean,
+    options: ExecuteSearchOptions = {},
   ): Promise<IBookGroupResult[]> {
+    const outcome = await this.executeSearchWithMeta(
+      telegramId,
+      rawQuery,
+      isLayoutRetry,
+      options,
+    );
+    return outcome.results;
+  }
+
+  private async executeSearchWithMeta(
+    telegramId: bigint,
+    rawQuery: string,
+    isLayoutRetry: boolean,
+    options: ExecuteSearchOptions = {},
+  ): Promise<ExecuteSearchWithMetaResult> {
+    const skipAnalytics = Boolean(options.skipAnalytics);
     const normalized = QueryNormalizer.normalize(rawQuery);
     const detectedIsbn = normalized.isbn;
     const probablyIsbn = Boolean(detectedIsbn);
@@ -436,15 +492,16 @@ export class BooksService {
     }
 
     if (!formattedQuery) {
-      return [];
+      return { results: [], normalizedQuery: '' };
     }
 
     const cacheKey = detectedIsbn
       ? `search:${detectedIsbn}`
       : `search:${formattedQuery}`;
     const startTime = Date.now();
-    const queryId =
-      await this.booksRepository.getOrCreateQueryId(formattedQuery);
+    const queryId = skipAnalytics
+      ? null
+      : await this.booksRepository.getOrCreateQueryId(formattedQuery);
     this.logger.log(`[SEARCH START] Key: ${cacheKey}`);
 
     // 1. Redis grouped-response cache
@@ -462,32 +519,35 @@ export class BooksService {
       this.logger.log('Redis cache hit');
       const cachedResult = JSON.parse(cached) as IBookGroupResult[];
       if (cachedResult.length > 0) {
-        const bookLinks = await this.handleRawBooksCache(
-          cachedResult,
-          queryId,
-          cacheKey,
-          formattedQuery,
-        );
-        const booksFromCache = bookLinks.map((link) => ({
-          link,
-          similarity: 0.0,
-        }));
-        try {
-          await this.handleSearchLog(
+        if (!skipAnalytics) {
+          const bookLinks = await this.handleRawBooksCache(
             cachedResult,
-            telegramId,
+            queryId,
+            cacheKey,
             formattedQuery,
-            booksFromCache,
-            undefined,
-            true,
           );
-        } catch (error) {
-          this.logger.error(
-            `Failed to log search: ${error instanceof Error ? error.message : String(error)}.`,
-            error,
-          );
+          const booksFromCache = bookLinks.map((link) => ({
+            link,
+            similarity: 0.0,
+          }));
+          try {
+            await this.handleSearchLog(
+              cachedResult,
+              telegramId,
+              formattedQuery,
+              booksFromCache,
+              undefined,
+              true,
+              skipAnalytics,
+            );
+          } catch (error) {
+            this.logger.error(
+              `Failed to log search: ${error instanceof Error ? error.message : String(error)}.`,
+              error,
+            );
+          }
         }
-        return cachedResult;
+        return { results: cachedResult, normalizedQuery: formattedQuery };
       }
     }
 
@@ -515,6 +575,7 @@ export class BooksService {
               uniqueLocalFresh,
               undefined,
               true,
+              skipAnalytics,
             );
           } catch (error) {
             this.logger.error(
@@ -522,7 +583,7 @@ export class BooksService {
               error,
             );
           }
-          return groupedLocal;
+          return { results: groupedLocal, normalizedQuery: formattedQuery };
         }
       }
 
@@ -635,6 +696,8 @@ export class BooksService {
           formattedQuery,
           fuzzyBooks,
           { allFailed: allStoresFailed },
+          false,
+          skipAnalytics,
         );
       } catch (error) {
         this.logger.error(
@@ -642,7 +705,7 @@ export class BooksService {
           error,
         );
       }
-      return result;
+      return { results: result, normalizedQuery: formattedQuery };
     }
 
     // 3. Local Author Resolution BEFORE external calls (Task 3)
@@ -681,6 +744,7 @@ export class BooksService {
             matchedCatalog,
             undefined,
             true,
+            skipAnalytics,
           );
         } catch (error) {
           this.logger.error(
@@ -688,7 +752,7 @@ export class BooksService {
             error,
           );
         }
-        return catalogGrouped;
+        return { results: catalogGrouped, normalizedQuery: formattedQuery };
       }
     }
 
@@ -743,6 +807,9 @@ export class BooksService {
               telegramId,
               formattedQuery,
               authorBooks,
+              undefined,
+              false,
+              skipAnalytics,
             );
           } catch (error) {
             this.logger.error(
@@ -750,7 +817,7 @@ export class BooksService {
               error,
             );
           }
-          return result;
+          return { results: result, normalizedQuery: formattedQuery };
         }
       } else {
         // Author + Title split locally (e.g., "коцюбинський інтермецо" -> author + "інтермецо")
@@ -804,6 +871,9 @@ export class BooksService {
               telegramId,
               formattedQuery,
               matchedBooks,
+              undefined,
+              false,
+              skipAnalytics,
             );
           } catch (error) {
             this.logger.error(
@@ -811,7 +881,7 @@ export class BooksService {
               error,
             );
           }
-          return result;
+          return { results: result, normalizedQuery: formattedQuery };
         }
       }
     }
@@ -901,6 +971,9 @@ export class BooksService {
                 telegramId,
                 formattedQuery,
                 authorsBooks,
+                undefined,
+                false,
+                skipAnalytics,
               );
             } catch (error) {
               this.logger.error(
@@ -908,7 +981,7 @@ export class BooksService {
                 error,
               );
             }
-            return result;
+            return { results: result, normalizedQuery: formattedQuery };
           }
         }
       }
@@ -939,7 +1012,12 @@ export class BooksService {
       this.logger.log(
         `[LAYOUT FALLBACK] 0 results for "${rawQuery}". Retrying once with Ukrainian layout "${normalized.layoutFallback}"`,
       );
-      return this.executeSearch(telegramId, normalized.layoutFallback, true);
+      return this.executeSearchWithMeta(
+        telegramId,
+        normalized.layoutFallback,
+        true,
+        options,
+      );
     }
 
     const endTime = Date.now();
@@ -973,6 +1051,8 @@ export class BooksService {
                 .join('; ')
             : undefined,
         },
+        false,
+        skipAnalytics,
       );
     } catch (error) {
       this.logger.error(
@@ -981,7 +1061,7 @@ export class BooksService {
       );
     }
 
-    return result;
+    return { results: result, normalizedQuery: formattedQuery };
   }
 
   private async probeStoreForDebug(
@@ -1302,6 +1382,122 @@ export class BooksService {
       yakaboo_called: yakabooCalled,
       total_latency_ms: Date.now() - totalStart,
       stores: liveProbes.map((p) => p.trace),
+    };
+  }
+
+  /**
+   * Executes the exact production user search pipeline (normalization, synonyms,
+   * local ISBN/author resolution, phonetic matching, cache/live bookstore aggregation,
+   * and final ranking) with skipAnalytics: true so ZERO search logs or user stats
+   * are written to the database.
+   */
+  async searchAsUser(rawQueryInput: unknown): Promise<SearchAsUserResponse> {
+    if (typeof rawQueryInput !== 'string') {
+      throw new BadRequestException('Field "query" must be a non-empty string');
+    }
+    const query = rawQueryInput.trim();
+    if (query.length === 0 || query.length > 256) {
+      throw new BadRequestException(
+        'Field "query" must be between 1 and 256 characters',
+      );
+    }
+
+    const startedAt = Date.now();
+    const { results: groupedResults, normalizedQuery } =
+      await this.executeSearchWithMeta(BigInt(0), query, false, {
+        skipAnalytics: true,
+      });
+
+    const allLinks = this.extractBookLinks(groupedResults);
+    const idByLink =
+      typeof this.booksRepository.findBookIdsByLinks === 'function'
+        ? await this.booksRepository.findBookIdsByLinks(allLinks)
+        : new Map<string, number>();
+
+    const results: SearchAsUserResultItem[] = [];
+    for (const group of groupedResults) {
+      for (const [displayTitle, groupData] of Object.entries(group)) {
+        const flatBooks: IBookInfo[] = [];
+        for (const formatType of [1, 2, 3] as const) {
+          const formatBooks = groupData.books[formatType] || [];
+          flatBooks.push(...formatBooks);
+        }
+
+        if (flatBooks.length === 0) {
+          continue;
+        }
+
+        const dedupedOffers = new Map<string, SearchAsUserOffer>();
+        let author: string | null = null;
+        let isbn: string | null = null;
+        let bookId: string | null = null;
+
+        for (const book of flatBooks) {
+          if (!author && book.author && book.author.trim()) {
+            author = book.author.trim();
+          }
+          if (!isbn && book.isbn && book.isbn.trim()) {
+            isbn = book.isbn.trim();
+          }
+          if (!bookId && book.link) {
+            const foundId = idByLink.get(book.link);
+            if (foundId !== undefined) {
+              bookId = String(foundId);
+            }
+          }
+
+          if (!book.link) continue;
+          const offerKey = `${book.store}:${book.link}`;
+          if (!dedupedOffers.has(offerKey)) {
+            dedupedOffers.set(offerKey, {
+              store_name: book.store || 'Unknown',
+              price: Number.isFinite(book.price) ? book.price : 0,
+              currency: 'UAH',
+              in_stock: Boolean(book.available),
+              url: book.link,
+            });
+          }
+        }
+
+        const offers = Array.from(dedupedOffers.values()).sort((a, b) => {
+          if (a.in_stock !== b.in_stock) {
+            return a.in_stock ? -1 : 1;
+          }
+          const aPos = a.price > 0;
+          const bPos = b.price > 0;
+          if (aPos !== bPos) {
+            return aPos ? -1 : 1;
+          }
+          return a.price - b.price;
+        });
+
+        const positivePrices = offers
+          .map((o) => o.price)
+          .filter((p) => Number.isFinite(p) && p > 0);
+        const minPrice =
+          positivePrices.length > 0
+            ? Math.min(...positivePrices)
+            : offers.length > 0
+              ? Math.min(...offers.map((o) => o.price))
+              : null;
+
+        results.push({
+          id: bookId,
+          title: displayTitle || flatBooks[0].title,
+          author,
+          isbn,
+          min_price: minPrice,
+          offers,
+        });
+      }
+    }
+
+    return {
+      query,
+      normalized_query: normalizedQuery,
+      total_results: results.length,
+      latency_ms: Date.now() - startedAt,
+      results,
     };
   }
 }

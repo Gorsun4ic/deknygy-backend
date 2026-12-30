@@ -103,6 +103,30 @@ export interface CatalogAuthorAliasItem {
   alias: string;
 }
 
+export type AuthorDirectorySort = 'books_count' | 'name' | 'created_at';
+
+export interface AuthorDirectoryParams {
+  q: string;
+  page: number;
+  limit: number;
+  sort: AuthorDirectorySort;
+}
+
+export interface AuthorDirectoryItem {
+  id: string;
+  name: string;
+  aliases: string[];
+  books_count: number;
+  created_at: string;
+}
+
+export interface AuthorDirectoryResponse {
+  page: number;
+  limit: number;
+  total: number;
+  items: AuthorDirectoryItem[];
+}
+
 export interface CatalogAuthorBookItem {
   id: string;
   title: string;
@@ -184,6 +208,12 @@ const VALID_BOOK_FILTERS = new Set<CatalogBookFilter>([
   'missing_isbn',
   'stale',
   'price_outlier',
+]);
+
+const VALID_AUTHOR_SORTS = new Set<AuthorDirectorySort>([
+  'books_count',
+  'name',
+  'created_at',
 ]);
 
 function escapeLikePattern(value: string): string {
@@ -484,6 +514,157 @@ export class AdminCatalogService {
     limit: number;
   } {
     return this.parsePagination(params, DEFAULT_AUTHOR_BOOKS_LIMIT);
+  }
+
+  parseAuthorDirectoryQuery(params: {
+    q?: string;
+    page?: string;
+    limit?: string;
+    sort?: string;
+  }): AuthorDirectoryParams {
+    const q = typeof params.q === 'string' ? params.q.trim() : '';
+    if (q.length > MAX_QUERY_LENGTH) {
+      throw new BadRequestException(
+        `Parameter "q" must be at most ${MAX_QUERY_LENGTH} characters`,
+      );
+    }
+
+    const rawSort = (params.sort ?? 'books_count').trim().toLowerCase();
+    if (!VALID_AUTHOR_SORTS.has(rawSort as AuthorDirectorySort)) {
+      throw new BadRequestException(
+        'Invalid "sort". Expected one of: books_count, name, created_at',
+      );
+    }
+
+    const { page, limit } = this.parsePagination(
+      { page: params.page, limit: params.limit },
+      DEFAULT_SEARCH_LIMIT,
+    );
+
+    return {
+      q,
+      page,
+      limit,
+      sort: rawSort as AuthorDirectorySort,
+    };
+  }
+
+  private buildAuthorDirectoryOrderBy(sort: AuthorDirectorySort): Prisma.Sql {
+    switch (sort) {
+      case 'name':
+        return Prisma.sql`ORDER BY LOWER(a."canonicalName") ASC, a."id" ASC`;
+      case 'created_at':
+        return Prisma.sql`ORDER BY a."createdAt" DESC, a."id" DESC`;
+      case 'books_count':
+      default:
+        return Prisma.sql`ORDER BY COUNT(ba."bookId") DESC, LOWER(a."canonicalName") ASC, a."id" ASC`;
+    }
+  }
+
+  private async runAuthorDirectorySql(
+    params: AuthorDirectoryParams,
+    useTrgm: boolean,
+  ): Promise<{ total: number; ids: number[] }> {
+    const whereClause = this.buildAuthorSearchWhereClause(params.q, useTrgm);
+    const orderByClause = this.buildAuthorDirectoryOrderBy(params.sort);
+    const offset = (params.page - 1) * params.limit;
+
+    const [countRows, idRows] = await Promise.all([
+      this.prisma.$queryRaw<CountRow[]>(Prisma.sql`
+        SELECT COUNT(*)::bigint AS total
+        FROM "Author" a
+        ${whereClause}
+      `),
+      this.prisma.$queryRaw<IdRow[]>(Prisma.sql`
+        SELECT a."id"
+        FROM "Author" a
+        LEFT JOIN "BookAuthor" ba ON ba."authorId" = a."id"
+        ${whereClause}
+        GROUP BY a."id"
+        ${orderByClause}
+        LIMIT ${params.limit}
+        OFFSET ${offset}
+      `),
+    ]);
+
+    const total = toCountNumber(countRows?.[0]?.total ?? 0);
+    const ids = Array.isArray(idRows)
+      ? idRows
+          .map((row) => Number(row.id))
+          .filter((id) => Number.isSafeInteger(id) && id > 0)
+      : [];
+
+    return { total, ids };
+  }
+
+  async listAuthorsDirectory(
+    params: AuthorDirectoryParams,
+  ): Promise<AuthorDirectoryResponse> {
+    const shouldTryTrgm = params.q.length >= 3;
+    let total = 0;
+    let ids: number[] = [];
+
+    if (shouldTryTrgm) {
+      try {
+        const res = await this.runAuthorDirectorySql(params, true);
+        total = res.total;
+        ids = res.ids;
+      } catch (error) {
+        this.logger.warn(
+          `Authors directory pg_trgm search fell back to ILIKE: ${error instanceof Error ? error.message : String(error)}`,
+        );
+        const res = await this.runAuthorDirectorySql(params, false);
+        total = res.total;
+        ids = res.ids;
+      }
+    } else {
+      const res = await this.runAuthorDirectorySql(params, false);
+      total = res.total;
+      ids = res.ids;
+    }
+
+    if (ids.length === 0) {
+      return {
+        page: params.page,
+        limit: params.limit,
+        total,
+        items: [],
+      };
+    }
+
+    const rows = await this.prisma.author.findMany({
+      where: { id: { in: ids } },
+      include: {
+        aliases: {
+          orderBy: { id: 'asc' },
+        },
+        _count: {
+          select: { bookAuthors: true },
+        },
+      },
+    });
+
+    const byId = new Map(rows.map((a) => [a.id, a]));
+    const items: AuthorDirectoryItem[] = [];
+
+    for (const id of ids) {
+      const author = byId.get(id);
+      if (!author) continue;
+      items.push({
+        id: String(author.id),
+        name: author.canonicalName,
+        aliases: author.aliases.map((al) => al.alias),
+        books_count: author._count?.bookAuthors ?? 0,
+        created_at: author.createdAt.toISOString(),
+      });
+    }
+
+    return {
+      page: params.page,
+      limit: params.limit,
+      total,
+      items,
+    };
   }
 
   async searchCatalog(

@@ -17,6 +17,7 @@ import {
 import { SkipThrottle } from '@nestjs/throttler';
 import {
   BooksService,
+  type SearchAsUserResponse,
   type SearchPipelineDebugResponse,
 } from '../books/books.service';
 import {
@@ -46,6 +47,7 @@ import {
 } from './services/admin-broadcast.service';
 import {
   AdminCatalogService,
+  type AuthorDirectoryResponse,
   type CatalogAuthorAliasesUpdateResponse,
   type CatalogAuthorDetailResponse,
   type CatalogAuthorMergeResponse,
@@ -63,6 +65,7 @@ import { type DirectMessageResult } from './services/admin-telegram.service';
 import {
   AdminUsersService,
   type AdminTopUserItem,
+  type AdminUserFeedbacksResponse,
   type AdminUserLookupResponse,
   type AdminUserSearchesResponse,
 } from './services/admin-users.service';
@@ -148,6 +151,17 @@ export class AdminController {
       throw new ServiceUnavailableException('Search service is unavailable');
     }
     return this.booksService.debugSearchPipeline(body?.query);
+  }
+
+  @Post('search/as-user')
+  @HttpCode(HttpStatus.OK)
+  async searchAsUser(
+    @Body() body?: { query?: unknown },
+  ): Promise<SearchAsUserResponse> {
+    if (!this.booksService) {
+      throw new ServiceUnavailableException('Search service is unavailable');
+    }
+    return this.booksService.searchAsUser(body?.query);
   }
 
   @Get('synonyms')
@@ -238,6 +252,16 @@ export class AdminController {
   ): Promise<AdminUserSearchesResponse> {
     const params = this.usersService.parseSearchesQuery({ page, limit });
     return this.usersService.getUserSearches(userId, params);
+  }
+
+  @Get('users/:user_id/feedbacks')
+  async getUserFeedbacks(
+    @Param('user_id') userId: string,
+    @Query('page') page?: string,
+    @Query('limit') limit?: string,
+  ): Promise<AdminUserFeedbacksResponse> {
+    const params = this.usersService.parseFeedbacksQuery({ page, limit });
+    return this.usersService.getUserFeedbacks(userId, params);
   }
 
   @Post('users/:user_id/message')
@@ -381,5 +405,40 @@ export class AdminController {
       throw new ServiceUnavailableException('Catalog service is unavailable');
     }
     return this.catalogService.addAuthorAlias(id, body?.alias);
+  }
+
+  @Get('authors')
+  async listAuthorsDirectory(
+    @Query('q') q?: string,
+    @Query('page') page?: string,
+    @Query('limit') limit?: string,
+    @Query('sort') sort?: string,
+  ): Promise<AuthorDirectoryResponse> {
+    if (!this.catalogService) {
+      throw new ServiceUnavailableException('Catalog service is unavailable');
+    }
+    const params = this.catalogService.parseAuthorDirectoryQuery({
+      q,
+      page,
+      limit,
+      sort,
+    });
+    return this.catalogService.listAuthorsDirectory(params);
+  }
+
+  @Get('authors/:id')
+  async getAuthorById(
+    @Param('id') id: string,
+    @Query('page') page?: string,
+    @Query('limit') limit?: string,
+  ): Promise<CatalogAuthorDetailResponse> {
+    if (!this.catalogService) {
+      throw new ServiceUnavailableException('Catalog service is unavailable');
+    }
+    const pagination = this.catalogService.parseAuthorDetailQuery({
+      page,
+      limit,
+    });
+    return this.catalogService.getAuthorDetail(id, pagination);
   }
 }

@@ -48,6 +48,23 @@ export interface AdminUserSearchesResponse {
   limit: number;
 }
 
+export interface AdminUserFeedbackItem {
+  id: string;
+  user_id: string;
+  message: string;
+  reviewed: boolean;
+  admin_reply_text: string | null;
+  replied_at: string | null;
+  created_at: string;
+}
+
+export interface AdminUserFeedbacksResponse {
+  total: number;
+  page: number;
+  limit: number;
+  items: AdminUserFeedbackItem[];
+}
+
 interface TopUserRow {
   user_id: string | bigint | number;
   username: string | null;
@@ -156,6 +173,39 @@ export class AdminUsersService {
     }
 
     let limit = 50;
+    if (query.limit !== undefined && query.limit !== '') {
+      if (!/^\d+$/.test(query.limit)) {
+        throw new BadRequestException(
+          'limit must be an integer between 1 and 100',
+        );
+      }
+      limit = Number.parseInt(query.limit, 10);
+      if (!Number.isSafeInteger(limit) || limit < 1 || limit > 100) {
+        throw new BadRequestException(
+          'limit must be an integer between 1 and 100',
+        );
+      }
+    }
+
+    return { page, limit };
+  }
+
+  parseFeedbacksQuery(query: { page?: string; limit?: string }): {
+    page: number;
+    limit: number;
+  } {
+    let page = 1;
+    if (query.page !== undefined && query.page !== '') {
+      if (!/^\d+$/.test(query.page)) {
+        throw new BadRequestException('page must be a positive integer');
+      }
+      page = Number.parseInt(query.page, 10);
+      if (!Number.isSafeInteger(page) || page < 1) {
+        throw new BadRequestException('page must be a positive integer');
+      }
+    }
+
+    let limit = 20;
     if (query.limit !== undefined && query.limit !== '') {
       if (!/^\d+$/.test(query.limit)) {
         throw new BadRequestException(
@@ -409,6 +459,49 @@ export class AdminUsersService {
       total,
       page,
       limit,
+    };
+  }
+
+  async getUserFeedbacks(
+    rawUserId: string,
+    params: { page: number; limit: number },
+  ): Promise<AdminUserFeedbacksResponse> {
+    // Intentionally does NOT filter EXCLUDED_USER_IDS (same debugging exception as lookupUser & getUserSearches)
+    const user = await this.findUserByIdentifier(rawUserId);
+    const { page, limit } = params;
+
+    const [rows, total] = await Promise.all([
+      this.prisma.feedback.findMany({
+        where: { userId: user.id },
+        orderBy: [{ createdAt: 'desc' }, { id: 'desc' }],
+        skip: (page - 1) * limit,
+        take: limit,
+        include: {
+          category: {
+            select: {
+              key: true,
+              description: true,
+            },
+          },
+        },
+      }),
+      this.prisma.feedback.count({ where: { userId: user.id } }),
+    ]);
+
+    return {
+      total,
+      page,
+      limit,
+      items: rows.map((row) => ({
+        id: String(row.id),
+        user_id: String(user.telegramId),
+        message:
+          row.message ?? row.category?.description ?? row.category?.key ?? '',
+        reviewed: Boolean(row.reviewed),
+        admin_reply_text: row.adminReplyText ?? null,
+        replied_at: toIsoOrNull(row.repliedAt),
+        created_at: toIso(row.createdAt),
+      })),
     };
   }
 
