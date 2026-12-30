@@ -1,4 +1,5 @@
 import {
+  BadRequestException,
   Injectable,
   Logger,
   HttpException,
@@ -42,8 +43,31 @@ import { YAKABOO_AUTHOR_SIMILARITY_THRESHOLD } from './constants/fuzzy-threshold
 import { StoreCircuitBreakerService } from './resilience/circuit-breaker.service';
 import { CatalogCacheService } from './catalog/catalog-cache.service';
 import { AuthorCatalogService } from './catalog/author-catalog.service';
+import { SearchSynonymsService } from './catalog/search-synonyms.service';
 import { QueryNormalizer } from './utils/query-normalizer';
 import { matchBooksPhonetically } from './utils/phonetic-matching.util';
+import { toPhoneticKey } from './utils/phonetic.util';
+
+export interface SearchDebugStoreTrace {
+  store_name: string;
+  source: 'cache' | 'live' | 'skipped';
+  latency_ms: number;
+  results_count: number;
+  error: string | null;
+}
+
+export interface SearchPipelineDebugResponse {
+  raw_query: string;
+  normalized_query: string;
+  synonym_applied: string | null;
+  phonetic_key: string;
+  detected_isbn: string | null;
+  local_author_match: string | null;
+  local_db_hit: boolean;
+  yakaboo_called: boolean;
+  total_latency_ms: number;
+  stores: SearchDebugStoreTrace[];
+}
 
 @Injectable()
 export class BooksService {
@@ -69,6 +93,7 @@ export class BooksService {
     private readonly circuitBreaker: StoreCircuitBreakerService,
     private readonly catalogCache: CatalogCacheService,
     @Optional() private readonly authorCatalog?: AuthorCatalogService,
+    @Optional() private readonly synonymsService?: SearchSynonymsService,
   ) {}
 
   private extractBookLinks(groupedResults: IBookGroupResult[]): string[] {
@@ -318,6 +343,7 @@ export class BooksService {
     formattedQuery: string,
     rawBooks: IBookInfo[] | Array<{ link: string; similarity: number }>,
     upstreamFailure?: { allFailed: boolean; errorMessage?: string },
+    servedFromCache: boolean = false,
   ) {
     if (result.length === 0) {
       await this.searchLogService.logUnsuccessfulSearch(
@@ -352,7 +378,7 @@ export class BooksService {
         formattedQuery,
         booksWithSimilarity,
         result,
-        { resultCount: result.length },
+        { resultCount: result.length, servedFromCache },
       );
     }
   }
@@ -394,9 +420,20 @@ export class BooksService {
     isLayoutRetry: boolean,
   ): Promise<IBookGroupResult[]> {
     const normalized = QueryNormalizer.normalize(rawQuery);
-    const formattedQuery = normalized.cleaned;
     const detectedIsbn = normalized.isbn;
     const probablyIsbn = Boolean(detectedIsbn);
+
+    let formattedQuery = normalized.cleaned;
+    if (!probablyIsbn && formattedQuery && this.synonymsService) {
+      const synonymMatch =
+        await this.synonymsService.resolveSynonym(formattedQuery);
+      if (synonymMatch.appliedSynonym) {
+        this.logger.log(
+          `[SYNONYM APPLIED] "${synonymMatch.appliedSynonym.source_term}" -> "${synonymMatch.appliedSynonym.target_term}" (query: "${formattedQuery}" -> "${synonymMatch.rewrittenQuery}")`,
+        );
+        formattedQuery = synonymMatch.rewrittenQuery;
+      }
+    }
 
     if (!formattedQuery) {
       return [];
@@ -441,6 +478,8 @@ export class BooksService {
             telegramId,
             formattedQuery,
             booksFromCache,
+            undefined,
+            true,
           );
         } catch (error) {
           this.logger.error(
@@ -474,6 +513,8 @@ export class BooksService {
               telegramId,
               formattedQuery,
               uniqueLocalFresh,
+              undefined,
+              true,
             );
           } catch (error) {
             this.logger.error(
@@ -638,6 +679,8 @@ export class BooksService {
             telegramId,
             formattedQuery,
             matchedCatalog,
+            undefined,
+            true,
           );
         } catch (error) {
           this.logger.error(
@@ -939,5 +982,326 @@ export class BooksService {
     }
 
     return result;
+  }
+
+  private async probeStoreForDebug(
+    apiCall: ApiCall,
+    query: string,
+  ): Promise<{ trace: SearchDebugStoreTrace; books: IBookInfo[] }> {
+    if (!this.circuitBreaker.canRequest(apiCall.name)) {
+      return {
+        trace: {
+          store_name: apiCall.name,
+          source: 'skipped',
+          latency_ms: 0,
+          results_count: 0,
+          error: 'Circuit breaker open',
+        },
+        books: [],
+      };
+    }
+
+    const started = Date.now();
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const timeoutPromise = new Promise<never>((_, reject) => {
+      timer = setTimeout(
+        () => reject(new Error(`Timeout after ${API_TIMEOUT}ms`)),
+        API_TIMEOUT,
+      );
+    });
+
+    try {
+      const raw = await Promise.race([
+        apiCall.service.search(query),
+        timeoutPromise,
+      ]);
+      const books = Array.isArray(raw) ? raw : [];
+      return {
+        trace: {
+          store_name: apiCall.name,
+          source: 'live',
+          latency_ms: Date.now() - started,
+          results_count: books.length,
+          error: null,
+        },
+        books,
+      };
+    } catch (error) {
+      const msg = error instanceof Error ? error.message : String(error);
+      return {
+        trace: {
+          store_name: apiCall.name,
+          source: 'live',
+          latency_ms: Date.now() - started,
+          results_count: 0,
+          error: msg.slice(0, 240),
+        },
+        books: [],
+      };
+    } finally {
+      if (timer) clearTimeout(timer);
+    }
+  }
+
+  /**
+   * Dry-run search pipeline debugger for /api/admin/search/debug.
+   * Executes query normalization, synonym rewrite, local author & DB lookups,
+   * and (on cache miss) store lookups WITHOUT logging anything to user analytics.
+   */
+  async debugSearchPipeline(
+    rawQueryInput: unknown,
+  ): Promise<SearchPipelineDebugResponse> {
+    if (typeof rawQueryInput !== 'string') {
+      throw new BadRequestException('Field "query" must be a non-empty string');
+    }
+    const rawQuery = rawQueryInput.trim();
+    if (rawQuery.length === 0 || rawQuery.length > 256) {
+      throw new BadRequestException(
+        'Field "query" must be between 1 and 256 characters',
+      );
+    }
+
+    const totalStart = Date.now();
+    const normalized = QueryNormalizer.normalize(rawQuery);
+    const detectedIsbn = normalized.isbn;
+    let effectiveQuery = normalized.cleaned;
+    let synonymApplied: string | null = null;
+
+    if (!detectedIsbn && effectiveQuery && this.synonymsService) {
+      const synonymRes =
+        await this.synonymsService.resolveSynonym(effectiveQuery);
+      if (synonymRes.appliedSynonym) {
+        effectiveQuery = synonymRes.rewrittenQuery;
+        synonymApplied = `${synonymRes.appliedSynonym.source_term} -> ${synonymRes.appliedSynonym.target_term}`;
+      }
+    }
+
+    const phoneticKey = toPhoneticKey(effectiveQuery);
+    const apiCalls = this.apiCalls;
+
+    if (!effectiveQuery) {
+      return {
+        raw_query: rawQuery,
+        normalized_query: '',
+        synonym_applied: synonymApplied,
+        phonetic_key: '',
+        detected_isbn: null,
+        local_author_match: null,
+        local_db_hit: false,
+        yakaboo_called: false,
+        total_latency_ms: Date.now() - totalStart,
+        stores: apiCalls.map((call) => ({
+          store_name: call.name,
+          source: 'skipped',
+          latency_ms: 0,
+          results_count: 0,
+          error: null,
+        })),
+      };
+    }
+
+    const cacheKey = detectedIsbn
+      ? `search:${detectedIsbn}`
+      : `search:${effectiveQuery}`;
+
+    const localAuthor =
+      !detectedIsbn && this.authorCatalog
+        ? await this.authorCatalog.resolveAuthorFromQuery(effectiveQuery)
+        : null;
+    const localAuthorMatch = localAuthor?.author ?? null;
+    const effectiveTitleQuery = localAuthor?.title || effectiveQuery;
+
+    // Helper to build per-store cache traces from a set of cached books
+    const buildCacheStoreTraces = (
+      cachedBooks: IBookInfo[],
+      lookupLatencyMs: number,
+    ): SearchDebugStoreTrace[] => {
+      const countsByStore = new Map<string, number>();
+      for (const book of cachedBooks) {
+        const key = (book.store || '').toLowerCase();
+        countsByStore.set(key, (countsByStore.get(key) ?? 0) + 1);
+      }
+      return apiCalls.map((call) => {
+        const lower = call.name.toLowerCase();
+        let count = countsByStore.get(lower) ?? 0;
+        if (count === 0) {
+          for (const [storeKey, cnt] of countsByStore.entries()) {
+            if (storeKey.includes(lower) || lower.includes(storeKey)) {
+              count += cnt;
+            }
+          }
+        }
+        return {
+          store_name: call.name,
+          source: count > 0 ? 'cache' : 'skipped',
+          latency_ms: count > 0 ? lookupLatencyMs : 0,
+          results_count: count,
+          error: null,
+        };
+      });
+    };
+
+    // 1. Check Redis grouped cache
+    const cacheLookupStart = Date.now();
+    let redisCached: string | null = null;
+    try {
+      redisCached = await this.redisService.get(cacheKey);
+    } catch {
+      redisCached = null;
+    }
+
+    if (redisCached) {
+      try {
+        const parsed = JSON.parse(redisCached) as IBookGroupResult[];
+        if (Array.isArray(parsed) && parsed.length > 0) {
+          const cachedBooks: IBookInfo[] = [];
+          for (const group of parsed) {
+            for (const groupData of Object.values(group)) {
+              for (const formatType of [1, 2, 3] as const) {
+                cachedBooks.push(...(groupData.books[formatType] || []));
+              }
+            }
+          }
+          return {
+            raw_query: rawQuery,
+            normalized_query: effectiveQuery,
+            synonym_applied: synonymApplied,
+            phonetic_key: phoneticKey,
+            detected_isbn: detectedIsbn,
+            local_author_match: localAuthorMatch,
+            local_db_hit: true,
+            yakaboo_called: false,
+            total_latency_ms: Date.now() - totalStart,
+            stores: buildCacheStoreTraces(
+              cachedBooks,
+              Date.now() - cacheLookupStart,
+            ),
+          };
+        }
+      } catch {
+        // Ignore malformed cache payload and continue tracing
+      }
+    }
+
+    // 2. Direct ISBN fast-path dry-run
+    if (detectedIsbn) {
+      const isbnLookupStart = Date.now();
+      const localIsbn = await this.catalogCache.findBooksByIsbn(detectedIsbn);
+      if (localIsbn.fresh.length > 0) {
+        return {
+          raw_query: rawQuery,
+          normalized_query: effectiveQuery,
+          synonym_applied: synonymApplied,
+          phonetic_key: phoneticKey,
+          detected_isbn: detectedIsbn,
+          local_author_match: null,
+          local_db_hit: true,
+          yakaboo_called: false,
+          total_latency_ms: Date.now() - totalStart,
+          stores: buildCacheStoreTraces(
+            localIsbn.fresh,
+            Date.now() - isbnLookupStart,
+          ),
+        };
+      }
+
+      const localHit = localIsbn.all.length > 0;
+      let yakabooCalled = false;
+      let queryForStores = localIsbn.resolvedTitle || detectedIsbn;
+
+      if (!localHit) {
+        yakabooCalled = true;
+        const yakabooRes = await this.safeYakabooLookup('ISBN-debug', () =>
+          this.yakabooApiService.searchByIsbn(detectedIsbn),
+        );
+        if (yakabooRes.books[0]?.title) {
+          queryForStores = yakabooRes.books[0].title;
+        }
+      }
+
+      const liveProbes = await Promise.all(
+        apiCalls.map((call) => this.probeStoreForDebug(call, queryForStores)),
+      );
+      if (
+        liveProbes.some(
+          (p) => p.trace.store_name === 'Yakaboo' && p.trace.source === 'live',
+        )
+      ) {
+        yakabooCalled = true;
+      }
+
+      return {
+        raw_query: rawQuery,
+        normalized_query: effectiveQuery,
+        synonym_applied: synonymApplied,
+        phonetic_key: phoneticKey,
+        detected_isbn: detectedIsbn,
+        local_author_match: null,
+        local_db_hit: localHit,
+        yakaboo_called: yakabooCalled,
+        total_latency_ms: Date.now() - totalStart,
+        stores: liveProbes.map((p) => p.trace),
+      };
+    }
+
+    // 3. Title / Author fresh catalog cache check
+    const catalogStart = Date.now();
+    const freshCatalogBooks =
+      await this.catalogCache.findFreshBooks(effectiveTitleQuery);
+    if (freshCatalogBooks.length > 0) {
+      const matchedCatalog = this.matchBooksWithPhoneticFallback(
+        effectiveTitleQuery,
+        [freshCatalogBooks],
+        localAuthorMatch ?? undefined,
+      );
+      if (matchedCatalog.length > 0) {
+        return {
+          raw_query: rawQuery,
+          normalized_query: effectiveQuery,
+          synonym_applied: synonymApplied,
+          phonetic_key: phoneticKey,
+          detected_isbn: null,
+          local_author_match: localAuthorMatch,
+          local_db_hit: true,
+          yakaboo_called: false,
+          total_latency_ms: Date.now() - totalStart,
+          stores: buildCacheStoreTraces(
+            matchedCatalog,
+            Date.now() - catalogStart,
+          ),
+        };
+      }
+    }
+
+    // 4. Local DB metadata check + live store dry-run
+    const localMeta = await this.catalogCache.findLocalMatchMetadata(
+      effectiveTitleQuery,
+      localAuthorMatch ?? undefined,
+    );
+    const localDbHit = localMeta.books.length > 0;
+    const liveSearchTerm = localAuthor
+      ? localMeta.title || localMeta.isbn || effectiveTitleQuery
+      : localMeta.title || effectiveQuery;
+
+    const liveProbes = await Promise.all(
+      apiCalls.map((call) => this.probeStoreForDebug(call, liveSearchTerm)),
+    );
+
+    const yakabooCalled = liveProbes.some(
+      (p) => p.trace.store_name === 'Yakaboo' && p.trace.source === 'live',
+    );
+
+    return {
+      raw_query: rawQuery,
+      normalized_query: effectiveQuery,
+      synonym_applied: synonymApplied,
+      phonetic_key: phoneticKey,
+      detected_isbn: localMeta.isbn ?? null,
+      local_author_match: localAuthorMatch,
+      local_db_hit: localDbHit,
+      yakaboo_called: yakabooCalled,
+      total_latency_ms: Date.now() - totalStart,
+      stores: liveProbes.map((p) => p.trace),
+    };
   }
 }

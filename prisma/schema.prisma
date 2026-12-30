@@ -93,11 +93,12 @@ model SearchLog {
   user           User         @relation(fields: [userId], references: [id])
   userId         BigInt
   searchedAt     DateTime     @default(now())
-  status         SearchStatus @default(SUCCESS)
-  resultCount    Int          @default(0)
-  errorMessage   String?
-  viewedBooks    ViewedBook[]
-  groupedResults Json? // Store the exact grouped results shown to user
+  status          SearchStatus @default(SUCCESS)
+  resultCount     Int          @default(0)
+  servedFromCache Boolean      @default(false)
+  errorMessage    String?
+  viewedBooks     ViewedBook[]
+  groupedResults  Json? // Store the exact grouped results shown to user
 
   @@index([queryId])
   @@index([userId])
@@ -218,6 +219,7 @@ model StoreHealthSnapshot {
   lastCheckedAt    DateTime
   errorRate        Float    @default(0)
   avgLatencyMs     Int      @default(0)
+  p95LatencyMs     Int      @default(0)
   lastErrorSnippet String?
   updatedAt        DateTime @default(now()) @updatedAt
 }
@@ -267,4 +269,13 @@ model AuthorAlias {
   @@index([authorId])
   @@index([normalizedName])
   @@index([phoneticKey])
+}
+
+model SearchSynonym {
+  id         Int      @id @default(autoincrement())
+  sourceTerm String   @unique
+  targetTerm String
+  createdAt  DateTime @default(now())
+
+  @@index([sourceTerm])
 }

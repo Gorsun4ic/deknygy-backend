@@ -1,9 +1,13 @@
 import { BadRequestException, Injectable, Optional } from '@nestjs/common';
-import { Prisma } from '@prisma/client';
+import { Prisma, SearchStatus } from '@prisma/client';
 import { PrismaService } from '../../prisma/prisma.service';
 import { AdminTelegramService } from './admin-telegram.service';
 
 export type AnalyticsRange = 'daily' | 'monthly' | 'all_time';
+
+export type DailySearchStatusFilter = 'all' | 'zero_results' | 'error';
+
+export type DailySearchItemStatus = 'success' | 'zero_results' | 'error';
 
 export interface AdminAnalyticsMetrics {
   total_searches: number;
@@ -47,6 +51,24 @@ export interface QueryDistributionItem {
 export interface QueryDistributionResponse {
   zero_query_users: number;
   distribution: QueryDistributionItem[];
+}
+
+export interface DailySearchItem {
+  id: string;
+  user_id: string;
+  username: string | null;
+  query: string;
+  results_count: number;
+  status: DailySearchItemStatus;
+  created_at: string;
+}
+
+export interface DailySearchesResponse {
+  date: string;
+  total: number;
+  page: number;
+  limit: number;
+  items: DailySearchItem[];
 }
 
 interface SearchBucketRow {
@@ -102,6 +124,19 @@ function formatUtcMonth(date: Date): string {
   const year = date.getUTCFullYear();
   const month = String(date.getUTCMonth() + 1).padStart(2, '0');
   return `${year}-${month}`;
+}
+
+function mapDailySearchStatus(
+  status: SearchStatus,
+  resultCount: number,
+): DailySearchItemStatus {
+  if (status === SearchStatus.FAILED) {
+    return 'error';
+  }
+  if (status === SearchStatus.NO_RESULTS || resultCount === 0) {
+    return 'zero_results';
+  }
+  return 'success';
 }
 
 export function buildAllTimeMonthRange(
@@ -195,6 +230,24 @@ export class AdminAnalyticsService {
     @Optional() private readonly telegramService?: AdminTelegramService,
   ) {}
 
+  private getExcludedUserIds(includeAllAdmins: boolean = false): bigint[] {
+    const baseExcluded = this.telegramService?.getExcludedUserBigInts() ?? [];
+    if (!includeAllAdmins) {
+      return baseExcluded;
+    }
+    const admins = this.telegramService?.getAdminTelegramBigInts() ?? [];
+    const seen = new Set<string>();
+    const merged: bigint[] = [];
+    for (const id of [...baseExcluded, ...admins]) {
+      const key = id.toString();
+      if (!seen.has(key)) {
+        seen.add(key);
+        merged.push(id);
+      }
+    }
+    return merged;
+  }
+
   parseRange(rawRange?: string): AnalyticsRange {
     if (!rawRange || rawRange === 'daily') {
       return 'daily';
@@ -254,6 +307,85 @@ export class AdminAnalyticsService {
     return { days, limit };
   }
 
+  parseDailySearchesParams(
+    query: {
+      date?: string;
+      status?: string;
+      page?: string;
+      limit?: string;
+    },
+    now: Date = new Date(),
+  ): {
+    date: string;
+    status: DailySearchStatusFilter;
+    page: number;
+    limit: number;
+  } {
+    const rawDate = (query.date ?? '').trim();
+    const date = rawDate || formatUtcDay(now);
+
+    if (!/^\d{4}-\d{2}-\d{2}$/.test(date)) {
+      throw new BadRequestException(
+        'date must be a valid calendar date in YYYY-MM-DD format',
+      );
+    }
+
+    const [yStr, mStr, dStr] = date.split('-');
+    const year = Number.parseInt(yStr, 10);
+    const month = Number.parseInt(mStr, 10);
+    const day = Number.parseInt(dStr, 10);
+    const parsedDate = new Date(Date.UTC(year, month - 1, day));
+    if (
+      Number.isNaN(parsedDate.getTime()) ||
+      parsedDate.getUTCFullYear() !== year ||
+      parsedDate.getUTCMonth() !== month - 1 ||
+      parsedDate.getUTCDate() !== day
+    ) {
+      throw new BadRequestException(
+        'date must be a valid calendar date in YYYY-MM-DD format',
+      );
+    }
+
+    const rawStatus = (query.status ?? 'all').trim();
+    if (
+      rawStatus !== 'all' &&
+      rawStatus !== 'zero_results' &&
+      rawStatus !== 'error'
+    ) {
+      throw new BadRequestException(
+        'status must be one of "all", "zero_results", or "error"',
+      );
+    }
+
+    let page = 1;
+    if (query.page !== undefined && query.page !== '') {
+      if (!/^\d+$/.test(query.page)) {
+        throw new BadRequestException('page must be a positive integer');
+      }
+      page = Number.parseInt(query.page, 10);
+      if (!Number.isSafeInteger(page) || page < 1) {
+        throw new BadRequestException('page must be a positive integer');
+      }
+    }
+
+    let limit = 50;
+    if (query.limit !== undefined && query.limit !== '') {
+      if (!/^\d+$/.test(query.limit)) {
+        throw new BadRequestException(
+          'limit must be an integer between 1 and 200',
+        );
+      }
+      limit = Number.parseInt(query.limit, 10);
+      if (!Number.isSafeInteger(limit) || limit < 1 || limit > 200) {
+        throw new BadRequestException(
+          'limit must be an integer between 1 and 200',
+        );
+      }
+    }
+
+    return { date, status: rawStatus, page, limit };
+  }
+
   async getAnalytics(
     range: AnalyticsRange,
     now: Date = new Date(),
@@ -264,6 +396,11 @@ export class AdminAnalyticsService {
 
     const { periods, windowStart, windowEndExclusive, pgFormat } =
       buildAnalyticsWindow(range, now);
+    const excludedIds = this.getExcludedUserIds(false);
+    const userAndClause =
+      excludedIds.length > 0
+        ? Prisma.sql`AND u."telegramId" NOT IN (${Prisma.join(excludedIds)})`
+        : Prisma.empty;
 
     const [searchRows, registrationRows, distinctTotalRows] = await Promise.all(
       [
@@ -282,6 +419,7 @@ export class AdminAnalyticsService {
           INNER JOIN "User" u ON u."id" = sl."userId"
           WHERE sl."searchedAt" >= ${windowStart}
             AND sl."searchedAt" < ${windowEndExclusive}
+            ${userAndClause}
           GROUP BY period
         `),
         this.prisma.$queryRaw<RegistrationBucketRow[]>(Prisma.sql`
@@ -291,6 +429,7 @@ export class AdminAnalyticsService {
           FROM "User" u
           WHERE u."firstSeen" >= ${windowStart}
             AND u."firstSeen" < ${windowEndExclusive}
+            ${userAndClause}
           GROUP BY period
         `),
         this.prisma.$queryRaw<DistinctWindowTotalsRow[]>(Prisma.sql`
@@ -304,6 +443,7 @@ export class AdminAnalyticsService {
           INNER JOIN "User" u ON u."id" = sl."userId"
           WHERE sl."searchedAt" >= ${windowStart}
             AND sl."searchedAt" < ${windowEndExclusive}
+            ${userAndClause}
         `),
       ],
     );
@@ -369,6 +509,17 @@ export class AdminAnalyticsService {
   private async getAllTimeAnalytics(
     now: Date,
   ): Promise<AdminAnalyticsResponse> {
+    const excludedIds = this.getExcludedUserIds(false);
+    const userWhereClause =
+      excludedIds.length > 0
+        ? Prisma.sql`WHERE u."telegramId" NOT IN (${Prisma.join(excludedIds)})`
+        : Prisma.empty;
+
+    const feedbackWhere =
+      excludedIds.length > 0
+        ? { user: { telegramId: { notIn: excludedIds } } }
+        : undefined;
+
     const [searchRows, registrationRows, distinctTotalRows, feedbacksCount] =
       await Promise.all([
         this.prisma.$queryRaw<SearchBucketRow[]>(Prisma.sql`
@@ -384,6 +535,7 @@ export class AdminAnalyticsService {
             END)::int AS new_users_who_searched
           FROM "SearchLog" sl
           INNER JOIN "User" u ON u."id" = sl."userId"
+          ${userWhereClause}
           GROUP BY period
           ORDER BY period ASC
         `),
@@ -392,6 +544,7 @@ export class AdminAnalyticsService {
             TO_CHAR(u."firstSeen", 'YYYY-MM') AS period,
             COUNT(*)::int AS new_registered_users
           FROM "User" u
+          ${userWhereClause}
           GROUP BY period
           ORDER BY period ASC
         `),
@@ -401,8 +554,11 @@ export class AdminAnalyticsService {
             COUNT(DISTINCT sl."userId")::int AS new_users_who_searched
           FROM "SearchLog" sl
           INNER JOIN "User" u ON u."id" = sl."userId"
+          ${userWhereClause}
         `),
-        this.prisma.feedback.count(),
+        feedbackWhere
+          ? this.prisma.feedback.count({ where: feedbackWhere })
+          : this.prisma.feedback.count(),
       ]);
 
     const searchByPeriod = new Map<string, SearchBucketRow>();
@@ -478,6 +634,11 @@ export class AdminAnalyticsService {
     now: Date = new Date(),
   ): Promise<FailedQueryLogItem[]> {
     const cutoff = new Date(now.getTime() - params.days * 86_400_000);
+    const excludedIds = this.getExcludedUserIds(false);
+    const userAndClause =
+      excludedIds.length > 0
+        ? Prisma.sql`AND u."telegramId" NOT IN (${Prisma.join(excludedIds)})`
+        : Prisma.empty;
 
     const rows = await this.prisma.$queryRaw<FailedQueryRow[]>(Prisma.sql`
       SELECT
@@ -491,9 +652,11 @@ export class AdminAnalyticsService {
         )::int AS zero_results_count
       FROM "SearchLog" sl
       INNER JOIN "Query" q ON q."id" = sl."queryId"
+      INNER JOIN "User" u ON u."id" = sl."userId"
       WHERE sl."searchedAt" >= ${cutoff}
         AND (sl."status" <> 'SUCCESS' OR sl."resultCount" = 0)
         AND LENGTH(TRIM(q."query")) > 0
+        ${userAndClause}
       GROUP BY LOWER(TRIM(q."query"))
       ORDER BY count DESC, last_seen_at DESC
       LIMIT ${params.limit}
@@ -519,13 +682,11 @@ export class AdminAnalyticsService {
   async getQueryDistribution(
     excludeAdmin: boolean,
   ): Promise<QueryDistributionResponse> {
-    const excludedAdminIds = excludeAdmin
-      ? (this.telegramService?.getAdminTelegramBigInts() ?? [])
-      : [];
+    const excludedIds = this.getExcludedUserIds(excludeAdmin);
 
     const whereClause =
-      excludedAdminIds.length > 0
-        ? Prisma.sql`WHERE u."telegramId" NOT IN (${Prisma.join(excludedAdminIds)})`
+      excludedIds.length > 0
+        ? Prisma.sql`WHERE u."telegramId" NOT IN (${Prisma.join(excludedIds)})`
         : Prisma.empty;
 
     const rows = await this.prisma.$queryRaw<QueryDistributionRow[]>(Prisma.sql`
@@ -567,6 +728,87 @@ export class AdminAnalyticsService {
     return {
       zero_query_users: zeroQueryUsers,
       distribution,
+    };
+  }
+
+  async getDailySearches(params: {
+    date: string;
+    status: DailySearchStatusFilter;
+    page: number;
+    limit: number;
+  }): Promise<DailySearchesResponse> {
+    const [yStr, mStr, dStr] = params.date.split('-');
+    const dayStart = new Date(
+      Date.UTC(
+        Number.parseInt(yStr, 10),
+        Number.parseInt(mStr, 10) - 1,
+        Number.parseInt(dStr, 10),
+      ),
+    );
+    const dayEndExclusive = new Date(dayStart.getTime() + 86_400_000);
+    const excludedIds = this.getExcludedUserIds(false);
+
+    const where: Prisma.SearchLogWhereInput = {
+      searchedAt: {
+        gte: dayStart,
+        lt: dayEndExclusive,
+      },
+      ...(excludedIds.length > 0
+        ? { user: { telegramId: { notIn: excludedIds } } }
+        : {}),
+    };
+
+    if (params.status === 'error') {
+      where.status = SearchStatus.FAILED;
+    } else if (params.status === 'zero_results') {
+      where.OR = [
+        { status: SearchStatus.NO_RESULTS },
+        { status: { not: SearchStatus.FAILED }, resultCount: 0 },
+      ];
+    }
+
+    const [rows, total] = await Promise.all([
+      this.prisma.searchLog.findMany({
+        where,
+        orderBy: [{ searchedAt: 'desc' }, { id: 'desc' }],
+        skip: (params.page - 1) * params.limit,
+        take: params.limit,
+        include: {
+          user: {
+            select: {
+              telegramId: true,
+              username: true,
+            },
+          },
+          query: {
+            select: {
+              query: true,
+            },
+          },
+        },
+      }),
+      this.prisma.searchLog.count({ where }),
+    ]);
+
+    const items: DailySearchItem[] = (rows ?? []).map((row) => ({
+      id: String(row.id),
+      user_id: String(row.user?.telegramId ?? row.userId),
+      username: row.user?.username ?? null,
+      query: row.query?.query ?? '',
+      results_count: row.resultCount,
+      status: mapDailySearchStatus(row.status, row.resultCount),
+      created_at:
+        row.searchedAt instanceof Date
+          ? row.searchedAt.toISOString()
+          : new Date(row.searchedAt).toISOString(),
+    }));
+
+    return {
+      date: params.date,
+      total,
+      page: params.page,
+      limit: params.limit,
+      items,
     };
   }
 }

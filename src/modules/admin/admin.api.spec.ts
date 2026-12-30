@@ -228,6 +228,7 @@ describe('Ops Admin REST API (/api/admin/*)', () => {
           lastCheckedAt: new Date('2026-04-10T10:00:00.000Z'),
           errorRate: 0.4,
           avgLatencyMs: 620,
+          p95LatencyMs: 890,
           lastErrorSnippet: 'HTTP 429 Too Many Requests',
         },
         {
@@ -236,6 +237,7 @@ describe('Ops Admin REST API (/api/admin/*)', () => {
           lastCheckedAt: new Date('2026-04-10T10:05:00.000Z'),
           errorRate: 0,
           avgLatencyMs: 280,
+          p95LatencyMs: 340,
           lastErrorSnippet: null,
         },
       ]);
@@ -260,6 +262,7 @@ describe('Ops Admin REST API (/api/admin/*)', () => {
 
       const summary = await service.getAdminHealthSummary();
       expect(summary.checked_at).toBe('2026-04-10T10:05:00.000Z');
+      expect(summary.cache_hit_rate_24h).toBe(0);
       expect(summary.stores).toEqual([
         {
           store_name: 'BookYe',
@@ -267,6 +270,7 @@ describe('Ops Admin REST API (/api/admin/*)', () => {
           last_checked_at: '2026-04-10T10:00:00.000Z',
           error_rate: 0.4,
           avg_latency_ms: 620,
+          p95_latency_ms: 890,
           last_error_snippet: 'HTTP 429 Too Many Requests',
         },
         {
@@ -275,6 +279,7 @@ describe('Ops Admin REST API (/api/admin/*)', () => {
           last_checked_at: '2026-04-10T10:05:00.000Z',
           error_rate: 0,
           avg_latency_ms: 280,
+          p95_latency_ms: 340,
           last_error_snippet: null,
         },
       ]);
@@ -1264,6 +1269,7 @@ describe('Ops Admin REST API (/api/admin/*)', () => {
     it('delegates all 9 endpoints cleanly to underlying services', async () => {
       const healthSummary = {
         checked_at: '2026-04-15T00:00:00.000Z',
+        cache_hit_rate_24h: 0,
         stores: [],
       };
       const analyticsResp = {

@@ -7,6 +7,7 @@ import { Prisma, SearchStatus } from '@prisma/client';
 export interface LogSearchOptions {
   status?: SearchStatus;
   resultCount?: number;
+  servedFromCache?: boolean;
   errorMessage?: string;
 }
 
@@ -77,6 +78,7 @@ export class SearchLogRepository {
         query: { connect: { id: existingQuery.id } },
         status,
         resultCount: inferredResultCount,
+        servedFromCache: options?.servedFromCache ?? false,
         errorMessage: options?.errorMessage
           ? options.errorMessage.slice(0, 500)
           : null,

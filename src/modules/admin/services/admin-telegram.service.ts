@@ -68,20 +68,10 @@ export class AdminTelegramService {
     ).trim();
   }
 
-  /**
-   * Resolves all configured admin Telegram IDs from ADMIN_CHAT_ID, ADMIN_IDS, and ADMIN_ID.
-   * Returns only valid numeric BigInts safe to bind into parameterized SQL IN (...) clauses.
-   */
-  getAdminTelegramBigInts(): bigint[] {
-    const combined = [
-      ...parseAdminChatIds(this.getEnv('ADMIN_CHAT_ID')),
-      ...parseAdminChatIds(this.getEnv('ADMIN_IDS')),
-      ...parseAdminChatIds(this.getEnv('ADMIN_ID')),
-    ];
-
+  private parseBigIntIds(rawIds: string[]): bigint[] {
     const unique = new Set<string>();
     const result: bigint[] = [];
-    for (const rawId of combined) {
+    for (const rawId of rawIds) {
       if (/^-?\d+$/.test(rawId) && !unique.has(rawId)) {
         unique.add(rawId);
         try {
@@ -92,6 +82,32 @@ export class AdminTelegramService {
       }
     }
     return result;
+  }
+
+  /**
+   * Resolves globally excluded user Telegram IDs from EXCLUDED_USER_IDS
+   * (falling back to ADMIN_CHAT_ID when EXCLUDED_USER_IDS is unset or empty).
+   * Returns only validated BigInts safe to bind into parameterized SQL IN (...) clauses.
+   */
+  getExcludedUserBigInts(): bigint[] {
+    const rawExcluded = this.getEnv('EXCLUDED_USER_IDS');
+    if (rawExcluded && rawExcluded.trim().length > 0) {
+      return this.parseBigIntIds(parseAdminChatIds(rawExcluded));
+    }
+    return this.parseBigIntIds(parseAdminChatIds(this.getEnv('ADMIN_CHAT_ID')));
+  }
+
+  /**
+   * Resolves all configured admin Telegram IDs from ADMIN_CHAT_ID, ADMIN_IDS, and ADMIN_ID.
+   * Returns only valid numeric BigInts safe to bind into parameterized SQL IN (...) clauses.
+   */
+  getAdminTelegramBigInts(): bigint[] {
+    const combined = [
+      ...parseAdminChatIds(this.getEnv('ADMIN_CHAT_ID')),
+      ...parseAdminChatIds(this.getEnv('ADMIN_IDS')),
+      ...parseAdminChatIds(this.getEnv('ADMIN_ID')),
+    ];
+    return this.parseBigIntIds(combined);
   }
 
   validateMessageText(rawText: unknown): string {
