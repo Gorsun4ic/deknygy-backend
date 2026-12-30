@@ -21,6 +21,8 @@ import { AdminAuthGuard } from './guards/admin-auth.guard';
 import {
   AdminAnalyticsService,
   type AdminAnalyticsResponse,
+  type FailedQueryLogItem,
+  type QueryDistributionResponse,
 } from './services/admin-analytics.service';
 import {
   AdminBroadcastService,
@@ -33,7 +35,15 @@ import {
   AdminFeedbackService,
   type AdminFeedbackItem,
   type AdminFeedbackListResponse,
+  type AdminFeedbackReplyResponse,
 } from './services/admin-feedback.service';
+import { type DirectMessageResult } from './services/admin-telegram.service';
+import {
+  AdminUsersService,
+  type AdminTopUserItem,
+  type AdminUserLookupResponse,
+  type AdminUserSearchesResponse,
+} from './services/admin-users.service';
 
 @SkipThrottle()
 @Controller('api/admin')
@@ -45,6 +55,7 @@ export class AdminController {
     private readonly analyticsService: AdminAnalyticsService,
     private readonly feedbackService: AdminFeedbackService,
     private readonly broadcastService: AdminBroadcastService,
+    private readonly usersService: AdminUsersService,
   ) {}
 
   @Get('health')
@@ -64,6 +75,27 @@ export class AdminController {
   ): Promise<AdminAnalyticsResponse> {
     const parsedRange = this.analyticsService.parseRange(range);
     return this.analyticsService.getAnalytics(parsedRange);
+  }
+
+  @Get('analytics/failed-queries')
+  async getFailedQueries(
+    @Query('days') days?: string,
+    @Query('limit') limit?: string,
+  ): Promise<FailedQueryLogItem[]> {
+    const params = this.analyticsService.parseFailedQueriesParams({
+      days,
+      limit,
+    });
+    return this.analyticsService.getFailedQueries(params);
+  }
+
+  @Get('analytics/query-distribution')
+  async getQueryDistribution(
+    @Query('exclude_admin') excludeAdmin?: string,
+  ): Promise<QueryDistributionResponse> {
+    const parsedExcludeAdmin =
+      this.analyticsService.parseExcludeAdmin(excludeAdmin);
+    return this.analyticsService.getQueryDistribution(parsedExcludeAdmin);
   }
 
   @Get('feedback')
@@ -86,6 +118,53 @@ export class AdminController {
     @Body() body?: { reviewed?: unknown },
   ): Promise<AdminFeedbackItem> {
     return this.feedbackService.updateReviewed(id, body?.reviewed);
+  }
+
+  @Post('feedback/:id/reply')
+  @HttpCode(HttpStatus.OK)
+  async replyToFeedback(
+    @Param('id') id: string,
+    @Body() body?: { text?: unknown },
+  ): Promise<AdminFeedbackReplyResponse> {
+    return this.feedbackService.replyToFeedback(id, body?.text);
+  }
+
+  @Get('users/top')
+  async getTopUsers(
+    @Query('limit') limit?: string,
+    @Query('period') period?: string,
+    @Query('exclude_admin') excludeAdmin?: string,
+  ): Promise<AdminTopUserItem[]> {
+    const params = this.usersService.parseTopUsersQuery({
+      limit,
+      period,
+      exclude_admin: excludeAdmin,
+    });
+    return this.usersService.getTopUsers(params);
+  }
+
+  @Get('users/lookup')
+  async lookupUser(@Query('q') q?: string): Promise<AdminUserLookupResponse> {
+    return this.usersService.lookupUser(q);
+  }
+
+  @Get('users/:user_id/searches')
+  async getUserSearches(
+    @Param('user_id') userId: string,
+    @Query('page') page?: string,
+    @Query('limit') limit?: string,
+  ): Promise<AdminUserSearchesResponse> {
+    const params = this.usersService.parseSearchesQuery({ page, limit });
+    return this.usersService.getUserSearches(userId, params);
+  }
+
+  @Post('users/:user_id/message')
+  @HttpCode(HttpStatus.OK)
+  async sendUserMessage(
+    @Param('user_id') userId: string,
+    @Body() body?: { text?: unknown },
+  ): Promise<DirectMessageResult> {
+    return this.usersService.sendDirectMessage(userId, body?.text);
   }
 
   @Post('broadcast/preview')

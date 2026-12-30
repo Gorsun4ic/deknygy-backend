@@ -9,6 +9,8 @@ import { AdminAuthGuard } from './guards/admin-auth.guard';
 import { AdminAnalyticsService } from './services/admin-analytics.service';
 import { AdminBroadcastService } from './services/admin-broadcast.service';
 import { AdminFeedbackService } from './services/admin-feedback.service';
+import { AdminTelegramService } from './services/admin-telegram.service';
+import { AdminUsersService } from './services/admin-users.service';
 
 @Module({
   imports: [ConfigModule, PrismaModule, HealthCheckModule, ResilientHttpModule],
@@ -16,10 +18,18 @@ import { AdminFeedbackService } from './services/admin-feedback.service';
   providers: [
     AdminAuthGuard,
     AdminExceptionFilter,
+    AdminTelegramService,
     AdminAnalyticsService,
     AdminFeedbackService,
     AdminBroadcastService,
+    AdminUsersService,
   ],
-  exports: [AdminAnalyticsService, AdminFeedbackService, AdminBroadcastService],
+  exports: [
+    AdminTelegramService,
+    AdminAnalyticsService,
+    AdminFeedbackService,
+    AdminBroadcastService,
+    AdminUsersService,
+  ],
 })
 export class AdminModule {}
