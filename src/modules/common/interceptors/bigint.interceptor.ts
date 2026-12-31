@@ -10,8 +10,8 @@ import { map } from 'rxjs/operators';
 
 @Injectable()
 export class BigIntInterceptor implements NestInterceptor {
-  private readonly logger: Logger;
-  constructor() {}
+  private readonly logger = new Logger(BigIntInterceptor.name);
+
   intercept(
     context: ExecutionContext,
     next: CallHandler<unknown>,
@@ -38,7 +38,7 @@ export class BigIntInterceptor implements NestInterceptor {
         return data;
       }
 
-      return JSON.parse(stringified) as unknown as T;
+      return JSON.parse(stringified) as T;
     } catch (error) {
       this.logger.error(
         `Failed to serialize bigint: ${error instanceof Error ? error.message : String(error)}.`,

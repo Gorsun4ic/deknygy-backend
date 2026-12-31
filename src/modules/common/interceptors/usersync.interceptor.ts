@@ -5,7 +5,7 @@ import {
   NestInterceptor,
 } from '@nestjs/common';
 import { Observable } from 'rxjs';
-import { UserSyncService } from 'src/modules/user/sync/sync.service';
+import { UserSyncService } from '../../user/sync/sync.service';
 
 @Injectable()
 export class UserSyncInterceptor implements NestInterceptor {
@@ -20,12 +20,8 @@ export class UserSyncInterceptor implements NestInterceptor {
     }>();
     // Assuming the telegramId is in the body, e.g., from a webhook
     // Adjust 'from.id' based on your actual payload structure (e.g. request.body.message.from.id)
-    const telegramId =
-      (request.body?.from?.id as unknown as bigint) ||
-      (request.body?.telegramId as unknown as bigint);
-    const username =
-      (request.body?.from?.username as unknown as string) ||
-      (request.body?.from?.username as unknown as string);
+    const telegramId = request.body?.from?.id || request.body?.telegramId;
+    const username = request.body?.from?.username;
 
     if (telegramId) {
       // Wait for the DB write to finish.

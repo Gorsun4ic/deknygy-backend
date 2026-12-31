@@ -1,7 +1,7 @@
 import { HttpAdapterHost, NestFactory } from '@nestjs/core';
 import { AppModule } from './app.module';
 import { config } from 'dotenv';
-import { BigIntInterceptor } from './common/interceptors/bigint.interceptor';
+import { BigIntInterceptor } from './modules/common/interceptors/bigint.interceptor';
 import { AdminExceptionFilter } from './modules/admin/filters/admin-exception.filter';
 
 config();

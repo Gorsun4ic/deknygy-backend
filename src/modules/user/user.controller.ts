@@ -17,7 +17,7 @@ import { CreateCustomFeedbackDto } from './feedback/dto/create-custom-feedback.d
 import { CreateStructuredFeedbackDto } from './feedback/dto/create-structured-feedback.dto';
 import { BotQuestionFeedbackDto } from './feedback/dto/bot-question-feedback.dto';
 import { UserSyncService } from './sync/sync.service';
-import { UserSyncInterceptor } from 'src/common/interceptors/usersync.interceptor';
+import { UserSyncInterceptor } from '../common/interceptors/usersync.interceptor';
 @Controller('user')
 export class UserController {
   constructor(

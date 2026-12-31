@@ -8,7 +8,7 @@ import { AnalyticsModule } from './modules/analytics/analytics.module';
 import { ScheduleModule } from '@nestjs/schedule';
 import { APP_GUARD, APP_INTERCEPTOR } from '@nestjs/core/constants';
 import { ThrottlerGuard, ThrottlerModule } from '@nestjs/throttler';
-import { UserSyncInterceptor } from './common/interceptors/usersync.interceptor';
+import { UserSyncInterceptor } from './modules/common/interceptors/usersync.interceptor';
 import { TasksModule } from './modules/tasks/tasks.module';
 import { AppController } from './app.controller';
 import { ProxyPoolModule } from './modules/common/http/proxy-pool.module';

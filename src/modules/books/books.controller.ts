@@ -1,6 +1,6 @@
 import { Controller, Get, Query, UseInterceptors } from '@nestjs/common';
 import { BooksService } from './books.service';
-import { UserSyncInterceptor } from 'src/common/interceptors/usersync.interceptor';
+import { UserSyncInterceptor } from '../common/interceptors/usersync.interceptor';
 @UseInterceptors(UserSyncInterceptor)
 @Controller('book')
 export class BooksController {
