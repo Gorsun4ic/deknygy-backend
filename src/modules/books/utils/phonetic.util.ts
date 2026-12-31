@@ -133,6 +133,29 @@ function getNgrams(value: string, n: number): Set<string> {
 }
 
 /**
+ * Strips non-essential punctuation (commas, periods, quotes, colons, brackets, newlines/tabs)
+ * and collapses whitespace while preserving original script/casing as well as word-internal
+ * apostrophes (e.g., "Мар'яна") and hyphens (e.g., "Кейт-Елізабет").
+ */
+export function sanitizeStoreSearchQuery(
+  text: string | null | undefined,
+): string {
+  if (!text) return '';
+
+  const apostrophePlaceholder = '\uE000';
+  const hyphenPlaceholder = '\uE001';
+
+  return normalizeUkrainianApostrophes(text)
+    .replace(/(?<=\p{L})'(?=\p{L})/gu, apostrophePlaceholder)
+    .replace(/(?<=[\p{L}\p{N}])-(?=[\p{L}\p{N}])/gu, hyphenPlaceholder)
+    .replace(/[^\p{L}\p{N}\s\uE000\uE001]+/gu, ' ')
+    .replace(/\uE000/g, "'")
+    .replace(/\uE001/g, '-')
+    .replace(/\s+/g, ' ')
+    .trim();
+}
+
+/**
  * Extracts the contiguous canonical spelling span from a matched catalog title that corresponds
  * to a user's misspelled or transliterated query.
  * Examples:
@@ -149,7 +172,7 @@ export function extractCanonicalQuerySpan(
   if (!queryPhon || !titlePhon) return null;
 
   if (queryPhon === titlePhon) {
-    return canonicalTitle.trim();
+    return sanitizeStoreSearchQuery(canonicalTitle) || null;
   }
 
   const rawWords = normalizeUkrainianApostrophes(canonicalTitle)
@@ -189,11 +212,11 @@ export function extractCanonicalQuerySpan(
   }
 
   if (bestSpan && bestScore >= 0.82) {
-    return bestSpan;
+    return sanitizeStoreSearchQuery(bestSpan) || null;
   }
 
   if (phoneticSimilarity(userQuery, canonicalTitle) >= 0.82) {
-    return canonicalTitle.trim();
+    return sanitizeStoreSearchQuery(canonicalTitle) || null;
   }
 
   return null;

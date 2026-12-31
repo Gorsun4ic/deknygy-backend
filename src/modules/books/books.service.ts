@@ -52,6 +52,7 @@ import { matchBooksPhonetically } from './utils/phonetic-matching.util';
 import {
   extractCanonicalQuerySpan,
   phoneticSimilarity,
+  sanitizeStoreSearchQuery,
   toPhoneticKey,
 } from './utils/phonetic.util';
 import { normalizeIsbn } from './utils/isbn.util';
@@ -1413,12 +1414,20 @@ export class BooksService {
     const effectiveAuthor = localAuthor?.author;
 
     // 4. Fresh Catalog Cache Hit (exact + phonetic + pg_trgm)
-    //    Only short-circuit immediately on an exact same-script non-merch cache hit;
-    //    for transliterated/misspelled queries (e.g. "інтермецо" -> "Intermezzo", "гарі потер" -> "Гаррі Поттер")
-    //    or merch-only hits, carry the fresh offers forward and fan out to remaining bookstores.
-    const freshCatalogBooks =
-      await this.catalogCache.findFreshBooks(effectiveTitleQuery);
+    //    Only short-circuit immediately on an exact same-script non-merch cache hit
+    //    WITH sufficient store coverage (either a fresh full-query snapshot in Redis or >= 3 fresh stores
+    //    and no additional uncovered stale stores in DB). Partial DB hits (e.g. 1-2 fresh rows)
+    //    carry forward while still running multi-store live fan-out so edition/store recall matches author search.
+    const hasCoverageHelper =
+      typeof this.catalogCache.findCatalogCoverage === 'function';
+    const catalogCoverage = hasCoverageHelper
+      ? await this.catalogCache.findCatalogCoverage(effectiveTitleQuery)
+      : null;
+    const freshCatalogBooks = catalogCoverage
+      ? catalogCoverage.fresh
+      : await this.catalogCache.findFreshBooks(effectiveTitleQuery);
     let freshCarryoverBooks: IBookInfo[] = [];
+    let staleCatalogCarryover: IBookInfo[] = [];
 
     if (freshCatalogBooks.length > 0) {
       const matchedCatalog = this.matchBooksWithPhoneticFallback(
@@ -1431,16 +1440,56 @@ export class BooksService {
 
       if (matchedCatalog.length > 0) {
         const allowMerchQuery = queryExplicitlyRequestsMerch(formattedQuery);
-        const hasNonMerchFresh = matchedCatalog.some(
+        const nonMerchFresh = matchedCatalog.filter(
           (book) => !isMerchTitle(book.title),
         );
+        const hasNonMerchFresh = nonMerchFresh.length > 0;
         const canonicalFromFresh = this.discoverCanonicalQueryFromResults(
           effectiveTitleQuery,
           [matchedCatalog],
         );
 
+        let hasSufficientStoreCoverage = true;
+        if (catalogCoverage) {
+          const matchedAllCatalog = this.matchBooksWithPhoneticFallback(
+            effectiveTitleQuery,
+            [catalogCoverage.all],
+            effectiveAuthor,
+            undefined,
+            formattedQuery,
+          );
+          staleCatalogCarryover = matchedAllCatalog.filter((b) =>
+            Boolean(b.isCachedPrice),
+          );
+
+          const freshStoreSet = new Set(
+            (allowMerchQuery ? matchedCatalog : nonMerchFresh)
+              .map((b) => (b.store || '').trim().toLowerCase())
+              .filter(Boolean),
+          );
+          const allNonMerch = allowMerchQuery
+            ? matchedAllCatalog
+            : matchedAllCatalog.filter((b) => !isMerchTitle(b.title));
+          const allStoreSet = new Set(
+            allNonMerch
+              .map((b) => (b.store || '').trim().toLowerCase())
+              .filter(Boolean),
+          );
+
+          const hasUncoveredStaleOffers =
+            allStoreSet.size > freshStoreSet.size ||
+            allNonMerch.length >
+              (allowMerchQuery ? matchedCatalog.length : nonMerchFresh.length);
+
+          hasSufficientStoreCoverage =
+            !hasUncoveredStaleOffers &&
+            (catalogCoverage.hasFreshQuerySnapshot || freshStoreSet.size >= 3);
+        }
+
         const canServeFromCacheOnly =
-          !canonicalFromFresh && (hasNonMerchFresh || allowMerchQuery);
+          !canonicalFromFresh &&
+          (hasNonMerchFresh || allowMerchQuery) &&
+          hasSufficientStoreCoverage;
 
         if (canServeFromCacheOnly) {
           const catalogGrouped = resolveAndGroupBooks(matchedCatalog);
@@ -1502,8 +1551,14 @@ export class BooksService {
         localMeta.title ||
         discoveredFromFresh ||
         undefined;
+      if (canonicalTitleQuery) {
+        canonicalTitleQuery =
+          sanitizeStoreSearchQuery(canonicalTitleQuery) || undefined;
+      }
       const storeSearchQuery =
-        canonicalTitleQuery || localMeta.isbn || localAuthor.title;
+        sanitizeStoreSearchQuery(
+          canonicalTitleQuery || localMeta.isbn || localAuthor.title,
+        ) || localAuthor.title;
 
       // Skip re-querying stores that already have a fresh non-merch cached offer
       const storesToQuery = this.apiCalls.filter(
@@ -1542,7 +1597,10 @@ export class BooksService {
           liveBuckets,
         );
         if (discoveredLiveCanonical) {
-          canonicalTitleQuery = discoveredLiveCanonical;
+          const cleanRetryQuery =
+            sanitizeStoreSearchQuery(discoveredLiveCanonical) ||
+            discoveredLiveCanonical;
+          canonicalTitleQuery = cleanRetryQuery;
           const zeroResultStoreNames = new Set(
             storeSummary.outcomes
               .filter((o) => o.ok && o.books.length === 0)
@@ -1553,7 +1611,7 @@ export class BooksService {
           );
           if (retryStores.length > 0) {
             const retrySummary = await callMultipleAPIsWithMeta(
-              discoveredLiveCanonical,
+              cleanRetryQuery,
               retryStores,
               API_TIMEOUT,
               this.circuitBreaker,
@@ -1570,10 +1628,13 @@ export class BooksService {
       );
       const mergedWithLocal = this.mergeWithCachedFallback(
         this.mergeWithCachedFallback(
-          this.mergeWithCachedFallback(liveBuckets, freshCarryoverBooks),
-          staleForFailed,
+          this.mergeWithCachedFallback(
+            this.mergeWithCachedFallback(liveBuckets, freshCarryoverBooks),
+            staleForFailed,
+          ),
+          localMeta.books,
         ),
-        localMeta.books,
+        staleCatalogCarryover,
       );
 
       const matchedBooks = this.matchBooksWithPhoneticFallback(
@@ -1622,9 +1683,15 @@ export class BooksService {
       discoveredFromFresh ||
       (localMeta.title &&
       phoneticSimilarity(formattedQuery, localMeta.title) >= 0.85
-        ? localMeta.title
+        ? sanitizeStoreSearchQuery(localMeta.title)
         : undefined);
-    const primaryQuery = resolvedCanonicalQuery || formattedQuery;
+    if (resolvedCanonicalQuery) {
+      resolvedCanonicalQuery =
+        sanitizeStoreSearchQuery(resolvedCanonicalQuery) || undefined;
+    }
+    const primaryQuery =
+      sanitizeStoreSearchQuery(resolvedCanonicalQuery || formattedQuery) ||
+      formattedQuery;
 
     const primarySearches: Array<ReturnType<typeof callMultipleAPIsWithMeta>> =
       [
@@ -1667,7 +1734,9 @@ export class BooksService {
         combinedLiveByStore,
       );
       if (discoveredFromLive) {
-        resolvedCanonicalQuery = discoveredFromLive;
+        const cleanRetryQuery =
+          sanitizeStoreSearchQuery(discoveredFromLive) || discoveredFromLive;
+        resolvedCanonicalQuery = cleanRetryQuery;
         const allowMerchQuery = queryExplicitlyRequestsMerch(formattedQuery);
         const retryStoreNames = new Set(
           multiApiSummary.outcomes
@@ -1685,7 +1754,7 @@ export class BooksService {
         );
         if (retryStores.length > 0) {
           const retrySummary = await callMultipleAPIsWithMeta(
-            discoveredFromLive,
+            cleanRetryQuery,
             retryStores,
             API_TIMEOUT,
             this.circuitBreaker,
@@ -1702,10 +1771,16 @@ export class BooksService {
     );
     const mergedResultsByStore = this.mergeWithCachedFallback(
       this.mergeWithCachedFallback(
-        this.mergeWithCachedFallback(combinedLiveByStore, freshCarryoverBooks),
-        staleForFailedStores,
+        this.mergeWithCachedFallback(
+          this.mergeWithCachedFallback(
+            combinedLiveByStore,
+            freshCarryoverBooks,
+          ),
+          staleForFailedStores,
+        ),
+        localMeta.books,
       ),
-      localMeta.books,
+      staleCatalogCarryover,
     );
 
     let fuzzyBooks = this.matchBooksWithPhoneticFallback(
@@ -2117,10 +2192,15 @@ export class BooksService {
       };
     }
 
-    // 3. Title / Author fresh catalog cache check
+    // 3. Title / Author fresh catalog cache check (mirrors production coverage guard)
     const catalogStart = Date.now();
-    const freshCatalogBooks =
-      await this.catalogCache.findFreshBooks(effectiveTitleQuery);
+    const debugCoverage =
+      typeof this.catalogCache.findCatalogCoverage === 'function'
+        ? await this.catalogCache.findCatalogCoverage(effectiveTitleQuery)
+        : null;
+    const freshCatalogBooks = debugCoverage
+      ? debugCoverage.fresh
+      : await this.catalogCache.findFreshBooks(effectiveTitleQuery);
     if (freshCatalogBooks.length > 0) {
       const matchedCatalog = this.matchBooksWithPhoneticFallback(
         effectiveTitleQuery,
@@ -2128,21 +2208,34 @@ export class BooksService {
         localAuthorMatch ?? undefined,
       );
       if (matchedCatalog.length > 0) {
-        return {
-          raw_query: rawQuery,
-          normalized_query: effectiveQuery,
-          synonym_applied: synonymApplied,
-          phonetic_key: phoneticKey,
-          detected_isbn: null,
-          local_author_match: localAuthorMatch,
-          local_db_hit: true,
-          yakaboo_called: false,
-          total_latency_ms: Date.now() - totalStart,
-          stores: buildCacheStoreTraces(
-            matchedCatalog,
-            Date.now() - catalogStart,
-          ),
-        };
+        const freshStores = new Set(
+          matchedCatalog
+            .filter((b) => !isMerchTitle(b.title))
+            .map((b) => (b.store || '').trim().toLowerCase())
+            .filter(Boolean),
+        );
+        const hasFullCoverage =
+          !debugCoverage ||
+          debugCoverage.hasFreshQuerySnapshot ||
+          freshStores.size >= 3;
+
+        if (hasFullCoverage) {
+          return {
+            raw_query: rawQuery,
+            normalized_query: effectiveQuery,
+            synonym_applied: synonymApplied,
+            phonetic_key: phoneticKey,
+            detected_isbn: null,
+            local_author_match: localAuthorMatch,
+            local_db_hit: true,
+            yakaboo_called: false,
+            total_latency_ms: Date.now() - totalStart,
+            stores: buildCacheStoreTraces(
+              matchedCatalog,
+              Date.now() - catalogStart,
+            ),
+          };
+        }
       }
     }
 
@@ -2152,9 +2245,14 @@ export class BooksService {
       localAuthorMatch ?? undefined,
     );
     const localDbHit = localMeta.books.length > 0;
-    const liveSearchTerm = localAuthor
-      ? localMeta.title || localMeta.isbn || effectiveTitleQuery
-      : localMeta.title || effectiveQuery;
+    const rawLiveSearchTerm = localAuthor
+      ? localMeta.correctedQuery ||
+        localMeta.title ||
+        localMeta.isbn ||
+        effectiveTitleQuery
+      : localMeta.correctedQuery || localMeta.title || effectiveQuery;
+    const liveSearchTerm =
+      sanitizeStoreSearchQuery(rawLiveSearchTerm) || effectiveQuery;
 
     const liveProbes = await Promise.all(
       apiCalls.map((call) => this.probeStoreForDebug(call, liveSearchTerm)),

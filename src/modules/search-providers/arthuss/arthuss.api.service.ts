@@ -12,7 +12,9 @@ export class ArthussApiService {
 
   async search(query: string): Promise<IBookInfo[]> {
     const response = await lastValueFrom(
-      this.httpService.get<ArthussResponseDto[]>(`${API_URL}&keyword=${query}`),
+      this.httpService.get<ArthussResponseDto[]>(
+        `${API_URL}&keyword=${encodeURIComponent(query)}`,
+      ),
     );
 
     if (!response.data || !Array.isArray(response.data)) {

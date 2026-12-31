@@ -33,9 +33,15 @@ export function matchBooksPhonetically(
     }
   }
 
+  const shortStopParticles = new Set(['a', 'v', 'u', 'i', 'z', 'ta']);
   const queryTokens = queryPhonetic
     .split(/\s+/)
     .filter((token) => token.length >= 2);
+  const substantiveQueryTokens = queryTokens.filter(
+    (token) => token.length >= 3 && !shortStopParticles.has(token),
+  );
+  const effectiveTokens =
+    substantiveQueryTokens.length >= 3 ? substantiveQueryTokens : queryTokens;
 
   const scored: Array<{ book: IBookInfo; score: number }> = [];
 
@@ -54,9 +60,9 @@ export function matchBooksPhonetically(
         (titlePhonetic.length >= 4 && queryPhonetic.includes(titlePhonetic)))
     ) {
       titleScore = Math.max(titleScore, 0.88);
-    } else if (queryTokens.length > 0) {
+    } else if (effectiveTokens.length > 0) {
       const titleTokens = titlePhonetic.split(/\s+/).filter(Boolean);
-      const matchedTokens = queryTokens.filter((qt) =>
+      const matchedTokens = effectiveTokens.filter((qt) =>
         titleTokens.some(
           (tt) =>
             tt === qt ||
@@ -64,7 +70,7 @@ export function matchBooksPhonetically(
             phoneticSimilarity(qt, tt) >= 0.8,
         ),
       );
-      const tokenCoverage = matchedTokens.length / queryTokens.length;
+      const tokenCoverage = matchedTokens.length / effectiveTokens.length;
       if (tokenCoverage >= 0.8) {
         titleScore = Math.max(titleScore, 0.72 + tokenCoverage * 0.18);
       }

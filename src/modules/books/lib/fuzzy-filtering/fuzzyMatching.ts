@@ -5,6 +5,19 @@ import { scoreBooks } from './scoreBooks';
 import { normalizeBookData } from '../normalizeBooksAuthorsAndTitles';
 import { getTitleWithoutAuthor } from '../getTitleWithoutAuthor';
 import { getUniqueAuthors } from '../../utils/genUniqueAuthors';
+import { normalizeString } from '../../utils/normalizeString';
+
+const SHORT_UKRAINIAN_PARTICLES = new Set([
+  'я',
+  'йа',
+  'в',
+  'у',
+  'і',
+  'й',
+  'з',
+  'та',
+]);
+
 /**
  * Performs fuzzy search on the book list and assigns a relevance score.
  * It filters the results to only include strong matches.
@@ -39,12 +52,46 @@ export const fuzzyMatching = (
     minMatchCharLength: 1, // Very permissive
   });
 
-  const results = fuse.search(queryWithoutAuthor);
+  const fuseResults = fuse.search(queryWithoutAuthor);
+
+  // Supplement Fuse.js results with normalized containment / token-coverage matches
+  // so long titles (>32 chars), punctuation variants, or author-prefixed/edition-suffixed
+  // titles are never dropped before scoreBooks evaluates them.
+  const normalizedTarget = normalizeString(queryWithoutAuthor);
+  const targetTokens = normalizedTarget.split(/\s+/).filter(Boolean);
+  const substantiveTokens = targetTokens.filter(
+    (t) => t.length >= 2 && !SHORT_UKRAINIAN_PARTICLES.has(t),
+  );
+
+  const mergedResults: Array<{ item: IBookInfo }> = [...fuseResults];
+  if (normalizedTarget.length >= 4 && normalizedBooks.length > 0) {
+    const seenItems = new Set<IBookInfo>(fuseResults.map((r) => r.item));
+    for (const book of normalizedBooks) {
+      if (seenItems.has(book) || !book?.title) continue;
+      const normTitle = normalizeString(book.title);
+      if (!normTitle) continue;
+
+      const containsFull = ` ${normTitle} `.includes(` ${normalizedTarget} `);
+      let matchesSubstantive = false;
+      if (!containsFull && substantiveTokens.length >= 3) {
+        const titleTokens = normTitle.split(/\s+/).filter(Boolean);
+        const hits = substantiveTokens.filter((qt) =>
+          titleTokens.some((bt) => bt === qt || (qt.length >= 4 && bt.includes(qt))),
+        ).length;
+        matchesSubstantive = hits / substantiveTokens.length >= 0.8;
+      }
+
+      if (containsFull || matchesSubstantive) {
+        seenItems.add(book);
+        mergedResults.push({ item: book });
+      }
+    }
+  }
 
   // If Fuse.js returns no results but we have a potential split query,
   // try scoring all books manually
 
-  if (results?.length === 0 && queryAuthor) {
+  if (mergedResults.length === 0 && queryAuthor) {
     console.log(
       'Fuse.js returned no results, trying manual scoring for split query',
     );
@@ -59,7 +106,7 @@ export const fuzzyMatching = (
 
   // Use the extracted scoring function
   return scoreBooks(
-    results,
+    mergedResults,
     queryWithoutAuthor,
     queryTitle,
     queryAuthor || author,

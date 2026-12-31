@@ -8,6 +8,7 @@ import {
 } from '../../common/interfaces/api/book.info';
 import { normalizeString } from '../utils/normalizeString';
 import { normalizeIsbn } from '../utils/isbn.util';
+import { sanitizeQueryText } from '../utils/query-normalizer';
 import {
   extractCanonicalQuerySpan,
   phoneticSimilarity,
@@ -20,6 +21,12 @@ import {
 
 export interface CachedCatalogEntry extends IBookInfo {
   updatedAt: string;
+}
+
+export interface CatalogCoverageResult {
+  fresh: IBookInfo[];
+  all: IBookInfo[];
+  hasFreshQuerySnapshot: boolean;
 }
 
 export interface LocalIsbnLookupResult {
@@ -279,6 +286,18 @@ export class CatalogCacheService {
     }
 
     const queryPhonetic = toPhoneticKey(query);
+    const shortStopParticles = new Set(['a', 'v', 'u', 'i', 'z', 'ta']);
+    const queryPhonTokens = queryPhonetic
+      .split(/\s+/)
+      .filter((token) => token.length >= 2);
+    const substantiveQueryTokens = queryPhonTokens.filter(
+      (token) => token.length >= 3 && !shortStopParticles.has(token),
+    );
+    const effectiveQueryTokens =
+      substantiveQueryTokens.length >= 3
+        ? substantiveQueryTokens
+        : queryPhonTokens;
+
     const authorPhonetic = author ? toPhoneticKey(author) : '';
     const authorTokens = authorPhonetic
       .split(/\s+/)
@@ -301,6 +320,20 @@ export class CatalogCacheService {
               (titlePhon.length >= 4 && queryPhonetic.includes(titlePhon)))
           ) {
             score = Math.max(score, 0.88);
+          } else if (effectiveQueryTokens.length >= 3) {
+            const titleTokens = titlePhon.split(/\s+/).filter(Boolean);
+            const matchedCount = effectiveQueryTokens.filter((qt) =>
+              titleTokens.some(
+                (tt) =>
+                  tt === qt ||
+                  (qt.length >= 4 && tt.includes(qt)) ||
+                  phoneticSimilarity(qt, tt) >= 0.8,
+              ),
+            ).length;
+            const coverage = matchedCount / effectiveQueryTokens.length;
+            if (coverage >= 0.8) {
+              score = Math.max(score, 0.72 + coverage * 0.18);
+            }
           }
         }
 
@@ -440,6 +473,21 @@ export class CatalogCacheService {
     }
   }
 
+  async findCatalogCoverage(
+    query: string,
+    isbn?: string,
+  ): Promise<CatalogCoverageResult> {
+    const { entries, hasFreshQuerySnapshot } =
+      await this.loadCatalogEntriesWithMeta(query, isbn);
+    const fresh = entries
+      .filter((entry) => this.isFresh(entry.updatedAt))
+      .map((entry) => this.toBookInfo(entry, false));
+    const all = entries.map((entry) =>
+      this.toBookInfo(entry, !this.isFresh(entry.updatedAt)),
+    );
+    return { fresh, all, hasFreshQuerySnapshot };
+  }
+
   async findFreshBooks(query: string, isbn?: string): Promise<IBookInfo[]> {
     const all = await this.loadCatalogEntries(query, isbn);
     return all
@@ -491,8 +539,20 @@ export class CatalogCacheService {
     query: string,
     isbn?: string,
   ): Promise<CachedCatalogEntry[]> {
+    const { entries } = await this.loadCatalogEntriesWithMeta(query, isbn);
+    return entries;
+  }
+
+  private async loadCatalogEntriesWithMeta(
+    query: string,
+    isbn?: string,
+  ): Promise<{
+    entries: CachedCatalogEntry[];
+    hasFreshQuerySnapshot: boolean;
+  }> {
     const results: CachedCatalogEntry[] = [];
     const seenLinks = new Set<string>();
+    let hasFreshQuerySnapshot = false;
 
     const addEntries = (entries: CachedCatalogEntry[]) => {
       for (const entry of entries) {
@@ -504,8 +564,9 @@ export class CatalogCacheService {
     };
 
     const cleanIsbn = normalizeIsbn(isbn) ?? '';
-    const normalizedQuery = normalizeString(query);
-    const phoneticQuery = toPhoneticKey(query);
+    const cleanQuery = sanitizeQueryText(query);
+    const normalizedQuery = normalizeString(cleanQuery || query);
+    const phoneticQuery = toPhoneticKey(cleanQuery || query);
 
     try {
       if (cleanIsbn) {
@@ -520,8 +581,11 @@ export class CatalogCacheService {
         const byQuery = await this.redisService.getJson<CachedCatalogEntry[]>(
           this.getQueryKey(normalizedQuery),
         );
-        if (byQuery) {
+        if (byQuery && byQuery.length > 0) {
           addEntries(byQuery);
+          hasFreshQuerySnapshot = byQuery.some((entry) =>
+            this.isFresh(entry.updatedAt),
+          );
         }
       }
     } catch (error) {
@@ -535,6 +599,7 @@ export class CatalogCacheService {
         normalizedQuery,
         cleanIsbn,
         phoneticQuery,
+        cleanQuery,
       );
       addEntries(dbBooks);
     } catch (error) {
@@ -543,7 +608,7 @@ export class CatalogCacheService {
       );
     }
 
-    return results;
+    return { entries: results, hasFreshQuerySnapshot };
   }
 
   private mapDbBooksToEntries(
@@ -583,10 +648,15 @@ export class CatalogCacheService {
     });
   }
 
+  private escapeLikePattern(value: string): string {
+    return value.replace(/[\\%_]/g, (match) => `\\${match}`);
+  }
+
   private async queryDatabaseCatalog(
     normalizedQuery: string,
     cleanIsbn: string,
     phoneticQuery: string,
+    cleanQuery = '',
   ): Promise<CachedCatalogEntry[]> {
     const orConditions: Record<string, unknown>[] = [];
     if (cleanIsbn) {
@@ -608,6 +678,25 @@ export class CatalogCacheService {
       orConditions.push({
         query: {
           query: normalizedQuery,
+        },
+      });
+    }
+    if (cleanQuery.length >= 2 && cleanQuery !== normalizedQuery) {
+      orConditions.push({
+        title: {
+          contains: cleanQuery,
+          mode: 'insensitive',
+        },
+      });
+      orConditions.push({
+        normalizedTitle: {
+          contains: cleanQuery,
+          mode: 'insensitive',
+        },
+      });
+      orConditions.push({
+        query: {
+          query: cleanQuery,
         },
       });
     }
@@ -651,21 +740,57 @@ export class CatalogCacheService {
       }
     }
 
-    // Phonetic & trigram similarity lookup via pg_trgm (parameterized Prisma.sql)
-    if (phoneticQuery.length >= 3 || normalizedQuery.length >= 3) {
+    // Phonetic, trigram, and punctuation-stripped similarity lookup via pg_trgm (parameterized Prisma.sql)
+    if (
+      phoneticQuery.length >= 3 ||
+      normalizedQuery.length >= 3 ||
+      cleanQuery.length >= 3
+    ) {
       try {
+        const phoneticLike =
+          phoneticQuery.length >= 3
+            ? `%${this.escapeLikePattern(phoneticQuery)}%`
+            : '';
+        const cleanLike =
+          cleanQuery.length >= 3
+            ? `%${this.escapeLikePattern(cleanQuery)}%`
+            : '';
+
         const rows = await this.prisma.$queryRaw<TrgmBookIdRow[]>(Prisma.sql`
           SELECT
             "id",
             GREATEST(
               COALESCE(similarity("phoneticTitle", ${phoneticQuery}), 0),
-              COALESCE(similarity("normalizedTitle", ${normalizedQuery}), 0)
+              COALESCE(similarity("normalizedTitle", ${normalizedQuery}), 0),
+              COALESCE(
+                similarity(
+                  TRIM(REGEXP_REPLACE(REGEXP_REPLACE(LOWER("title"), '[.,;:!?()[\]{}«»"“”„—–\-]+', ' ', 'g'), '\s+', ' ', 'g')),
+                  ${cleanQuery}
+                ),
+                0
+              )
             ) AS sim
           FROM "Book"
-          WHERE ("phoneticTitle" IS NOT NULL AND similarity("phoneticTitle", ${phoneticQuery}) >= 0.45)
-             OR ("normalizedTitle" IS NOT NULL AND similarity("normalizedTitle", ${normalizedQuery}) >= 0.45)
+          WHERE (
+              "phoneticTitle" IS NOT NULL
+              AND (
+                similarity("phoneticTitle", ${phoneticQuery}) >= 0.45
+                OR (${phoneticLike} <> '' AND "phoneticTitle" LIKE ${phoneticLike} ESCAPE '\')
+              )
+            )
+            OR ("normalizedTitle" IS NOT NULL AND similarity("normalizedTitle", ${normalizedQuery}) >= 0.45)
+            OR (
+              ${cleanLike} <> ''
+              AND (
+                TRIM(REGEXP_REPLACE(REGEXP_REPLACE(LOWER("title"), '[.,;:!?()[\]{}«»"“”„—–\-]+', ' ', 'g'), '\s+', ' ', 'g')) LIKE ${cleanLike} ESCAPE '\'
+                OR similarity(
+                  TRIM(REGEXP_REPLACE(REGEXP_REPLACE(LOWER("title"), '[.,;:!?()[\]{}«»"“”„—–\-]+', ' ', 'g'), '\s+', ' ', 'g')),
+                  ${cleanQuery}
+                ) >= 0.45
+              )
+            )
           ORDER BY sim DESC
-          LIMIT 30
+          LIMIT 60
         `);
 
         const matchedIds = Array.isArray(rows)
