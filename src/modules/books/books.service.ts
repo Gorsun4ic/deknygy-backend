@@ -728,6 +728,61 @@ export class BooksService {
     return [...new Set(rawBookLinks)];
   }
 
+  private async attachBookIds(
+    groupedResults: IBookGroupResult[],
+  ): Promise<IBookGroupResult[]> {
+    if (groupedResults.length === 0) {
+      return groupedResults;
+    }
+
+    const allLinks = this.extractBookLinks(groupedResults);
+    const idByLink =
+      typeof this.booksRepository.findBookIdsByLinks === 'function'
+        ? await this.booksRepository.findBookIdsByLinks(allLinks)
+        : new Map<string, number>();
+
+    return groupedResults.map((group) => {
+      const enrichedGroup: IBookGroupResult = {};
+      for (const [displayTitle, groupData] of Object.entries(group)) {
+        let groupId: string | null = groupData.id ?? null;
+        const enrichedBooks: Record<1 | 2 | 3, IBookInfo[]> = {
+          1: [],
+          2: [],
+          3: [],
+        };
+
+        for (const formatType of [1, 2, 3] as const) {
+          const formatBooks = groupData.books[formatType] || [];
+          enrichedBooks[formatType] = formatBooks.map((book) => {
+            const resolvedNumericId = book.link
+              ? (idByLink.get(book.link) ?? idByLink.get(book.link.trim()))
+              : undefined;
+            const resolvedId =
+              resolvedNumericId !== undefined
+                ? String(resolvedNumericId)
+                : (book.id ?? null);
+
+            if (!groupId && resolvedId) {
+              groupId = resolvedId;
+            }
+
+            return {
+              ...book,
+              id: resolvedId,
+            };
+          });
+        }
+
+        enrichedGroup[displayTitle] = {
+          ...groupData,
+          id: groupId,
+          books: enrichedBooks,
+        };
+      }
+      return enrichedGroup;
+    });
+  }
+
   async searchBook(
     telegramId: bigint,
     query: string,
@@ -749,7 +804,8 @@ export class BooksService {
       );
     }
 
-    return this.executeSearch(telegramId, query, false);
+    const results = await this.executeSearch(telegramId, query, false);
+    return this.attachBookIds(results);
   }
 
   private async executeSearch(

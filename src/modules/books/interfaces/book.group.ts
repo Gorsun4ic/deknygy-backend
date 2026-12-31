@@ -14,6 +14,7 @@ export interface IBookGroup {
 
 export interface IBookGroupResult {
   [key: string]: {
+    id?: string | null;
     books: Record<Exclude<FormatType, 0>, IBookInfo[]>;
     similarity: number;
   };

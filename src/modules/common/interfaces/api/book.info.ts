@@ -6,6 +6,7 @@
 export type FormatType = 0 | 1 | 2 | 3;
 
 export interface IBookInfo {
+  id?: string | null;
   title: string;
   author: string | null;
   price: number;

@@ -24,6 +24,7 @@ describe('BooksService resilience (decoupled Yakaboo + cache-first + graceful de
   let booksRepoMock: {
     getOrCreateQueryId: jest.Mock;
     saveBooks: jest.Mock;
+    findBookIdsByLinks: jest.Mock;
   };
   let searchLogMock: {
     logSearch: jest.Mock;
@@ -56,6 +57,9 @@ describe('BooksService resilience (decoupled Yakaboo + cache-first + graceful de
     booksRepoMock = {
       getOrCreateQueryId: jest.fn().mockResolvedValue(42),
       saveBooks: jest.fn().mockResolvedValue(undefined),
+      findBookIdsByLinks: jest
+        .fn()
+        .mockResolvedValue(new Map<string, number>()),
     };
     searchLogMock = {
       logSearch: jest.fn().mockResolvedValue({ id: 1 }),
@@ -242,6 +246,51 @@ describe('BooksService resilience (decoupled Yakaboo + cache-first + graceful de
       BigInt(1005),
       expect.any(String),
       expect.objectContaining({ failed: true }),
+    );
+  });
+
+  it('attaches canonical database book IDs to both groups and individual offers on searchBook', async () => {
+    ksdMock.search.mockResolvedValue([
+      {
+        title: 'Кобзар',
+        author: 'Тарас Шевченко',
+        price: 320,
+        link: 'https://ksd.ua/kobzar',
+        store: 'KSD',
+        available: true,
+        format: 1,
+      },
+    ]);
+    bookYeMock.search.mockResolvedValue([
+      {
+        title: 'Кобзар',
+        author: 'Тарас Шевченко',
+        price: 99,
+        link: 'https://book-ye.com.ua/kobzar-ebook',
+        store: 'BookYe',
+        available: true,
+        format: 2,
+      },
+    ]);
+    booksRepoMock.findBookIdsByLinks.mockResolvedValue(
+      new Map<string, number>([
+        ['https://ksd.ua/kobzar', 101],
+        ['https://book-ye.com.ua/kobzar-ebook', 202],
+      ]),
+    );
+
+    const result = await booksService.searchBook(BigInt(1006), 'Кобзар');
+
+    expect(result).toHaveLength(1);
+    const group = Object.values(result[0])[0];
+    expect(group.id).toBe('101');
+    expect(group.books[1][0].id).toBe('101');
+    expect(group.books[2][0].id).toBe('202');
+    expect(booksRepoMock.findBookIdsByLinks).toHaveBeenCalledWith(
+      expect.arrayContaining([
+        'https://ksd.ua/kobzar',
+        'https://book-ye.com.ua/kobzar-ebook',
+      ]),
     );
   });
 });
