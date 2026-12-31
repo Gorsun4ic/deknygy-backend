@@ -150,6 +150,70 @@ export class RedisService implements OnModuleInit, OnModuleDestroy {
   }
 
   /**
+   * Acquires a short-lived distributed lock (SET NX EX) with in-memory fallback.
+   * Returns true if acquired, false if already held by another runner.
+   */
+  async acquireLock(
+    key: string,
+    token: string,
+    ttlSeconds: number,
+  ): Promise<boolean> {
+    if (!key || !token || ttlSeconds <= 0) {
+      return false;
+    }
+
+    if (this.useMemoryFallback || !this.client) {
+      const existing = this.getMemoryValue(key);
+      if (existing !== null) {
+        return false;
+      }
+      this.memoryStore.set(key, {
+        value: token,
+        expiresAt: Date.now() + ttlSeconds * 1000,
+      });
+      return true;
+    }
+
+    try {
+      const result = await this.client.set(key, token, 'EX', ttlSeconds, 'NX');
+      return result === 'OK';
+    } catch (error) {
+      this.logger.warn(
+        `Redis acquireLock failed for "${key}", allowing local guard fallback: ${error instanceof Error ? error.message : String(error)}`,
+      );
+      return true;
+    }
+  }
+
+  /**
+   * Releases a previously acquired lock only if the stored token matches.
+   */
+  async releaseLock(key: string, token: string): Promise<void> {
+    if (!key || !token) {
+      return;
+    }
+
+    if (this.useMemoryFallback || !this.client) {
+      const existing = this.getMemoryValue(key);
+      if (existing === token) {
+        this.memoryStore.delete(key);
+      }
+      return;
+    }
+
+    try {
+      const current = await this.client.get(key);
+      if (current === token) {
+        await this.client.del(key);
+      }
+    } catch (error) {
+      this.logger.warn(
+        `Redis releaseLock failed for "${key}": ${error instanceof Error ? error.message : String(error)}`,
+      );
+    }
+  }
+
+  /**
    * Rate limiting using sliding window algorithm
    * @param key - Unique identifier for the rate limit (e.g., user ID)
    * @param limit - Maximum number of requests allowed

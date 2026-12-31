@@ -30,6 +30,8 @@ const PRISMA_MODELS = new Set([
   'authorAlias',
   'bookAuthor',
   'searchSynonym',
+  'priceWatch',
+  'priceAlertLog',
 ]);
 
 function createMockModelDelegate() {

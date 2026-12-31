@@ -34,6 +34,8 @@ import { AdminUsersService } from './services/admin-users.service';
     AdminCatalogService,
   ],
   exports: [
+    AdminAuthGuard,
+    AdminExceptionFilter,
     AdminTelegramService,
     AdminAnalyticsService,
     AdminFeedbackService,

@@ -28,6 +28,8 @@ model Book {
   cacheLogs       CacheLog[]
   viewedBooks     ViewedBook[]
   bookAuthors     BookAuthor[]
+  priceWatches    PriceWatch[]
+  priceAlertLogs  PriceAlertLog[]
 
   @@index([storeId])
   @@index([formatId])
@@ -294,4 +296,53 @@ model SearchSynonym {
   createdAt  DateTime @default(now())
 
   @@index([sourceTerm])
+}
+
+model PriceWatch {
+  id             String          @id @default(uuid())
+  userId         String          @map("user_id")
+  bookId         Int             @map("book_id")
+  watchType      String          @default("price_drop") @map("watch_type")
+  initialPrice   Float?          @map("initial_price")
+  lastSeenPrice  Float?          @map("last_seen_price")
+  targetPrice    Float?          @map("target_price")
+  currency       String          @default("UAH")
+  isActive       Boolean         @default(true) @map("is_active")
+  lastNotifiedAt DateTime?       @map("last_notified_at")
+  createdAt      DateTime        @default(now()) @map("created_at")
+  updatedAt      DateTime        @default(now()) @updatedAt @map("updated_at")
+  book           Book            @relation(fields: [bookId], references: [id], onDelete: Cascade)
+  alertLogs      PriceAlertLog[]
+
+  @@unique([userId, bookId, watchType])
+  @@index([userId])
+  @@index([bookId])
+  @@index([watchType])
+  @@index([isActive])
+  @@index([userId, isActive])
+  @@index([bookId, isActive])
+}
+
+model PriceAlertLog {
+  id           String     @id @default(uuid())
+  watchId      String     @map("watch_id")
+  userId       String     @map("user_id")
+  bookId       Int        @map("book_id")
+  alertType    String     @map("alert_type")
+  oldPrice     Float?     @map("old_price")
+  newPrice     Float      @map("new_price")
+  storeName    String     @map("store_name")
+  storeUrl     String     @map("store_url")
+  status       String     @default("pending")
+  errorMessage String?    @map("error_message")
+  createdAt    DateTime   @default(now()) @map("created_at")
+  updatedAt    DateTime   @default(now()) @updatedAt @map("updated_at")
+  watch        PriceWatch @relation(fields: [watchId], references: [id], onDelete: Cascade)
+  book         Book       @relation(fields: [bookId], references: [id], onDelete: Cascade)
+
+  @@index([watchId])
+  @@index([userId])
+  @@index([bookId])
+  @@index([status])
+  @@index([status, createdAt])
 }
