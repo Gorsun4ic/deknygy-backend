@@ -1,9 +1,15 @@
-import { BadRequestException, ConflictException, NotFoundException } from '@nestjs/common';
+import {
+  BadRequestException,
+  ConflictException,
+  NotFoundException,
+} from '@nestjs/common';
 import { ConfigService } from '@nestjs/config';
+import { AdminExceptionFilter } from '../admin/filters/admin-exception.filter';
 import { AdminAlertsController } from './admin-alerts.controller';
 import { AlertsController } from './alerts.controller';
 import {
   PriceAlertsService,
+  evaluateWatchAlertRule,
   isMeaningfulPriceDrop,
   selectLowestValidInStockOffer,
 } from './price-alerts.service';
@@ -68,6 +74,16 @@ function createInMemoryAlertsTestHarness(
   let alertSeq = 1;
 
   const prisma = {
+    book: {
+      update: jest.fn(),
+      updateMany: jest.fn(),
+      upsert: jest.fn(),
+    },
+    price: {
+      create: jest.fn(),
+      update: jest.fn(),
+      updateMany: jest.fn(),
+    },
     priceWatch: {
       findUnique: jest.fn().mockImplementation(
         ({
@@ -318,6 +334,21 @@ function createInMemoryAlertsTestHarness(
           }
           Object.assign(found, data, { updatedAt: new Date() });
           return Promise.resolve({ ...found });
+        },
+      ),
+      deleteMany: jest.fn().mockImplementation(
+        ({ where }: { where?: { userId?: string } }) => {
+          let deletedCount = 0;
+          for (let i = alertLogs.length - 1; i >= 0; i -= 1) {
+            if (
+              where?.userId === undefined ||
+              alertLogs[i].userId === where.userId
+            ) {
+              alertLogs.splice(i, 1);
+              deletedCount += 1;
+            }
+          }
+          return Promise.resolve({ count: deletedCount });
         },
       ),
     },
@@ -884,11 +915,32 @@ describe('Price-Drop & Back-in-Stock Alerts API', () => {
           .fn()
           .mockResolvedValue({ ok: true, deactivated_count: 2 }),
         getPendingAlerts: jest.fn().mockResolvedValue([]),
-        updateAlertStatus: jest.fn().mockResolvedValue({ id: 'a1', status: 'sent' }),
+        updateAlertStatus: jest
+          .fn()
+          .mockResolvedValue({ id: 'a1', status: 'sent' }),
         getAdminStats: jest.fn().mockResolvedValue({ active_watches_count: 0 }),
         runPriceCheckCycle: jest
           .fn()
-          .mockResolvedValue({ books_checked: 1, alerts_created: 0, duration_ms: 5 }),
+          .mockResolvedValue({
+            books_checked: 1,
+            alerts_created: 0,
+            duration_ms: 5,
+          }),
+        simulateAlert: jest.fn().mockResolvedValue({
+          dry_run: true,
+          would_trigger: true,
+          reason: 'price_drop_threshold_met',
+          watch_id: 'w1',
+          old_price: 230,
+          new_price: 150,
+          drop_amount: 80,
+          drop_percent: 34.78,
+          cooldown_ok: true,
+          alert_log_id: null,
+        }),
+        deleteAlertLogsForUser: jest
+          .fn()
+          .mockResolvedValue({ ok: true, deleted_count: 2 }),
       };
 
       const watchesCtrl = new WatchesController(serviceMock as never);
@@ -903,10 +955,20 @@ describe('Price-Drop & Back-in-Stock Alerts API', () => {
       await alertsCtrl.updateAlertStatus('a1', { status: 'sent' });
       await adminAlertsCtrl.getAlertStats();
       await adminAlertsCtrl.runNow();
+      await adminAlertsCtrl.simulateAlert({
+        user_id: 'u1',
+        book_id: '1',
+        simulated_price: 150,
+      });
+      await adminAlertsCtrl.deleteAlertLogs('u1');
 
       expect(serviceMock.createWatch).toHaveBeenCalledTimes(1);
       expect(serviceMock.listUserWatches).toHaveBeenCalledWith('u1');
-      expect(serviceMock.deleteWatch).toHaveBeenCalledWith('1', 'u1', 'price_drop');
+      expect(serviceMock.deleteWatch).toHaveBeenCalledWith(
+        '1',
+        'u1',
+        'price_drop',
+      );
       expect(serviceMock.deactivateAllUserWatches).toHaveBeenCalledWith('u1');
       expect(serviceMock.getPendingAlerts).toHaveBeenCalledWith('25');
       expect(serviceMock.updateAlertStatus).toHaveBeenCalledWith('a1', {
@@ -914,6 +976,344 @@ describe('Price-Drop & Back-in-Stock Alerts API', () => {
       });
       expect(serviceMock.getAdminStats).toHaveBeenCalledTimes(1);
       expect(serviceMock.runPriceCheckCycle).toHaveBeenCalledTimes(1);
+      expect(serviceMock.simulateAlert).toHaveBeenCalledWith({
+        user_id: 'u1',
+        book_id: '1',
+        simulated_price: 150,
+      });
+      expect(serviceMock.deleteAlertLogsForUser).toHaveBeenCalledWith('u1');
+    });
+  });
+
+  describe('7. Admin Alert Simulation & Log Cleanup', () => {
+    it('runs real threshold/cooldown evaluation on enqueue_alert: false with ZERO DB writes', async () => {
+      const harness = createInMemoryAlertsTestHarness([
+        {
+          id: 99,
+          title: 'Місто',
+          isbn: '9786170000099',
+          offers: [
+            {
+              store_name: 'Yakaboo',
+              price: 230,
+              currency: 'UAH',
+              in_stock: true,
+              url: 'https://yakaboo.ua/misto',
+              updated_at: '2026-12-31T00:00:00.000Z',
+            },
+          ],
+        },
+      ]);
+
+      const createdWatch = await harness.service.createWatch({
+        user_id: 'u-sim',
+        book_id: '99',
+      });
+
+      // Reset call counts after setup so we can strictly assert ZERO writes during simulation
+      jest.clearAllMocks();
+
+      const now = new Date('2026-12-31T10:00:00.000Z');
+      const dryRun = await harness.service.simulateAlert(
+        {
+          user_id: 'u-sim',
+          book_id: '99',
+          simulated_price: 150,
+          watch_type: 'price_drop',
+          store_name: 'Yakaboo (TEST)',
+          store_url: 'https://yakaboo.ua',
+          enqueue_alert: false,
+        },
+        now,
+      );
+
+      expect(dryRun).toEqual({
+        dry_run: true,
+        would_trigger: true,
+        reason: 'price_drop_threshold_met',
+        watch_id: createdWatch.watch_id,
+        old_price: 230,
+        new_price: 150,
+        drop_amount: 80,
+        drop_percent: 34.78,
+        cooldown_ok: true,
+        alert_log_id: null,
+      });
+
+      // Strictly ZERO DB writes or catalog scrapes
+      expect(harness.prisma.priceAlertLog.create).not.toHaveBeenCalled();
+      expect(harness.prisma.priceWatch.update).not.toHaveBeenCalled();
+      expect(harness.prisma.priceWatch.updateMany).not.toHaveBeenCalled();
+      expect(harness.prisma.book.update).not.toHaveBeenCalled();
+      expect(harness.prisma.price.create).not.toHaveBeenCalled();
+      expect(harness.adminCatalogService.refreshBook).not.toHaveBeenCalled();
+      expect(harness.alertLogs).toHaveLength(0);
+
+      // Cooldown check enforced by shared rule evaluator
+      harness.watches[0].lastNotifiedAt = new Date(
+        now.getTime() - 2 * 60 * 60 * 1000,
+      );
+      const cooldownResult = await harness.service.simulateAlert(
+        {
+          user_id: 'u-sim',
+          book_id: '99',
+          simulated_price: 150,
+        },
+        now,
+      );
+      expect(cooldownResult.dry_run).toBe(true);
+      expect(cooldownResult.would_trigger).toBe(false);
+      expect(cooldownResult.cooldown_ok).toBe(false);
+      expect(cooldownResult.reason).toBe('cooldown_active');
+      expect(cooldownResult.alert_log_id).toBeNull();
+      expect(harness.prisma.priceAlertLog.create).not.toHaveBeenCalled();
+
+      // Missing watch returns 404 with { code: 'WATCH_NOT_FOUND' } and AdminExceptionFilter preserves code
+      try {
+        await harness.service.simulateAlert({
+          user_id: 'u-missing',
+          book_id: '99',
+          simulated_price: 150,
+        });
+        fail('Expected NotFoundException with WATCH_NOT_FOUND');
+      } catch (err) {
+        expect(err).toBeInstanceOf(NotFoundException);
+        expect((err as NotFoundException).getResponse()).toMatchObject({
+          code: 'WATCH_NOT_FOUND',
+        });
+
+        const statusMock = jest.fn();
+        const jsonMock = jest.fn();
+        statusMock.mockReturnValue({ json: jsonMock });
+        const filter = new AdminExceptionFilter();
+        filter.catch(err, {
+          switchToHttp: () => ({
+            getRequest: () => ({
+              path: '/api/admin/alerts/simulate',
+              method: 'POST',
+            }),
+            getResponse: () => ({ status: statusMock }),
+          }),
+        } as never);
+        expect(statusMock).toHaveBeenCalledWith(404);
+        expect(jsonMock).toHaveBeenCalledWith(
+          expect.objectContaining({ code: 'WATCH_NOT_FOUND' }),
+        );
+      }
+    });
+
+    it('creates ONE pending PriceAlertLog on enqueue_alert: true when rules pass without modifying Book, Offer, or PriceWatch', async () => {
+      const harness = createInMemoryAlertsTestHarness([
+        {
+          id: 101,
+          title: 'Захар Беркут',
+          isbn: '9786170000101',
+          offers: [
+            {
+              store_name: 'Vivat',
+              price: 230,
+              currency: 'UAH',
+              in_stock: true,
+              url: 'https://vivat.com.ua/zakhar',
+              updated_at: '2026-12-31T00:00:00.000Z',
+            },
+          ],
+        },
+      ]);
+
+      const watch = await harness.service.createWatch({
+        user_id: 'u-e2e',
+        book_id: '101',
+      });
+      jest.clearAllMocks();
+
+      const res = await harness.service.simulateAlert({
+        user_id: 'u-e2e',
+        book_id: '101',
+        simulated_price: 150,
+        watch_type: 'price_drop',
+        store_name: 'Yakaboo (TEST)',
+        store_url: 'https://yakaboo.ua',
+        enqueue_alert: true,
+      });
+
+      expect(res.dry_run).toBe(false);
+      expect(res.would_trigger).toBe(true);
+      expect(res.reason).toBe('price_drop_threshold_met');
+      expect(res.watch_id).toBe(watch.watch_id);
+      expect(res.old_price).toBe(230);
+      expect(res.new_price).toBe(150);
+      expect(res.drop_amount).toBe(80);
+      expect(res.drop_percent).toBe(34.78);
+      expect(res.cooldown_ok).toBe(true);
+      expect(res.alert_log_id).toBe('alert-1');
+
+      expect(harness.prisma.priceAlertLog.create).toHaveBeenCalledTimes(1);
+      expect(harness.alertLogs).toHaveLength(1);
+      expect(harness.alertLogs[0]).toMatchObject({
+        id: 'alert-1',
+        watchId: watch.watch_id,
+        userId: 'u-e2e',
+        bookId: 101,
+        alertType: 'price_drop',
+        oldPrice: 230,
+        newPrice: 150,
+        storeName: 'Yakaboo (TEST)',
+        storeUrl: 'https://yakaboo.ua',
+        status: 'pending',
+      });
+
+      // Book, Offer/Price, and PriceWatch remain completely untouched
+      expect(harness.prisma.book.update).not.toHaveBeenCalled();
+      expect(harness.prisma.price.create).not.toHaveBeenCalled();
+      expect(harness.prisma.priceWatch.update).not.toHaveBeenCalled();
+      expect(harness.prisma.priceWatch.updateMany).not.toHaveBeenCalled();
+      expect(harness.adminCatalogService.refreshBook).not.toHaveBeenCalled();
+      expect(harness.watches[0].lastSeenPrice).toBe(230);
+      expect(harness.watches[0].lastNotifiedAt).toBeNull();
+      expect(harness.watches[0].isActive).toBe(true);
+    });
+
+    it('does NOT create a PriceAlertLog on enqueue_alert: true when rules fail (e.g., simulated_price=0 or drop < 10 UAH)', async () => {
+      const harness = createInMemoryAlertsTestHarness([
+        {
+          id: 102,
+          title: 'Кайдашева сімʼя',
+          isbn: '9786170000102',
+          offers: [
+            {
+              store_name: 'Vivat',
+              price: 230,
+              currency: 'UAH',
+              in_stock: true,
+              url: 'https://vivat.com.ua/kaidash',
+              updated_at: '2026-12-31T00:00:00.000Z',
+            },
+          ],
+        },
+      ]);
+
+      await harness.service.createWatch({
+        user_id: 'u-fail',
+        book_id: '102',
+      });
+      jest.clearAllMocks();
+
+      const zeroRes = await harness.service.simulateAlert({
+        user_id: 'u-fail',
+        book_id: '102',
+        simulated_price: 0,
+        watch_type: 'price_drop',
+        enqueue_alert: true,
+      });
+      expect(zeroRes.dry_run).toBe(false);
+      expect(zeroRes.would_trigger).toBe(false);
+      expect(zeroRes.reason).toBe('invalid_price_range');
+      expect(zeroRes.alert_log_id).toBeNull();
+
+      const tinyDropRes = await harness.service.simulateAlert({
+        user_id: 'u-fail',
+        book_id: '102',
+        simulated_price: 222,
+        watch_type: 'price_drop',
+        enqueue_alert: true,
+      });
+      expect(tinyDropRes.dry_run).toBe(false);
+      expect(tinyDropRes.would_trigger).toBe(false);
+      expect(tinyDropRes.reason).toBe('below_drop_threshold');
+      expect(tinyDropRes.drop_amount).toBe(8);
+      expect(tinyDropRes.alert_log_id).toBeNull();
+
+      // Rejects unsafe URL scheme
+      await expect(
+        harness.service.simulateAlert({
+          user_id: 'u-fail',
+          book_id: '102',
+          simulated_price: 150,
+          store_url: 'javascript:alert(1)',
+          enqueue_alert: true,
+        }),
+      ).rejects.toThrow(BadRequestException);
+
+      // Shared rule evaluator helper sanity check for back_in_stock
+      const bisEval = evaluateWatchAlertRule(
+        {
+          watchType: 'back_in_stock',
+          lastSeenPrice: null,
+          targetPrice: null,
+          lastNotifiedAt: null,
+        },
+        199,
+        new Date(),
+      );
+      expect(bisEval.would_trigger).toBe(true);
+      expect(bisEval.reason).toBe('back_in_stock_available');
+      expect(bisEval.old_price).toBeNull();
+
+      expect(harness.prisma.priceAlertLog.create).not.toHaveBeenCalled();
+      expect(harness.alertLogs).toHaveLength(0);
+    });
+
+    it('DELETE /api/admin/alerts/logs requires user_id (400 if missing) and deletes ONLY that user logs', async () => {
+      const harness = createInMemoryAlertsTestHarness([
+        {
+          id: 103,
+          title: 'Хіба ревуть воли',
+          isbn: '9786170000103',
+          offers: [
+            {
+              store_name: 'Vivat',
+              price: 300,
+              currency: 'UAH',
+              in_stock: true,
+              url: 'https://vivat.com.ua/voly',
+              updated_at: '2026-12-31T00:00:00.000Z',
+            },
+          ],
+        },
+      ]);
+
+      await harness.service.createWatch({ user_id: 'u-test', book_id: '103' });
+      await harness.service.createWatch({ user_id: 'u-real', book_id: '103' });
+
+      await harness.service.simulateAlert({
+        user_id: 'u-test',
+        book_id: '103',
+        simulated_price: 200,
+        enqueue_alert: true,
+      });
+      await harness.service.simulateAlert({
+        user_id: 'u-test',
+        book_id: '103',
+        simulated_price: 180,
+        enqueue_alert: true,
+      });
+      await harness.service.simulateAlert({
+        user_id: 'u-real',
+        book_id: '103',
+        simulated_price: 200,
+        enqueue_alert: true,
+      });
+      expect(harness.alertLogs).toHaveLength(3);
+
+      // Missing or blank user_id MUST reject with 400 and never delete anything
+      await expect(
+        harness.service.deleteAlertLogsForUser(undefined),
+      ).rejects.toThrow(BadRequestException);
+      await expect(
+        harness.service.deleteAlertLogsForUser('   '),
+      ).rejects.toThrow(BadRequestException);
+      expect(harness.prisma.priceAlertLog.deleteMany).not.toHaveBeenCalled();
+      expect(harness.alertLogs).toHaveLength(3);
+
+      // Deleting for u-test removes ONLY u-test's 2 rows and preserves u-real's log
+      const cleanupRes = await harness.service.deleteAlertLogsForUser('u-test');
+      expect(cleanupRes).toEqual({ ok: true, deleted_count: 2 });
+      expect(harness.prisma.priceAlertLog.deleteMany).toHaveBeenCalledWith({
+        where: { userId: 'u-test' },
+      });
+      expect(harness.alertLogs).toHaveLength(1);
+      expect(harness.alertLogs[0].userId).toBe('u-real');
     });
   });
 });

@@ -1,9 +1,12 @@
 import {
+  Body,
   Controller,
+  Delete,
   Get,
   HttpCode,
   HttpStatus,
   Post,
+  Query,
   UseFilters,
   UseGuards,
 } from '@nestjs/common';
@@ -13,7 +16,10 @@ import { AdminAuthGuard } from '../admin/guards/admin-auth.guard';
 import { PriceAlertsService } from './price-alerts.service';
 import {
   type AdminAlertsStatsResponse,
+  type DeleteAlertLogsResponse,
   type PriceCheckRunResponse,
+  type SimulateAlertInput,
+  type SimulateAlertResponse,
 } from './price-alerts.types';
 
 @SkipThrottle()
@@ -32,5 +38,20 @@ export class AdminAlertsController {
   @HttpCode(HttpStatus.OK)
   async runNow(): Promise<PriceCheckRunResponse> {
     return this.priceAlertsService.runPriceCheckCycle();
+  }
+
+  @Post('simulate')
+  @HttpCode(HttpStatus.OK)
+  async simulateAlert(
+    @Body() body?: SimulateAlertInput,
+  ): Promise<SimulateAlertResponse> {
+    return this.priceAlertsService.simulateAlert(body);
+  }
+
+  @Delete('logs')
+  async deleteAlertLogs(
+    @Query('user_id') userId?: string,
+  ): Promise<DeleteAlertLogsResponse> {
+    return this.priceAlertsService.deleteAlertLogsForUser(userId);
   }
 }

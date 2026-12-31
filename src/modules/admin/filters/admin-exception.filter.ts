@@ -36,6 +36,7 @@ export class AdminExceptionFilter extends BaseExceptionFilter {
 
     let status = HttpStatus.INTERNAL_SERVER_ERROR;
     let message = 'Internal server error';
+    let code: string | undefined;
 
     if (exception instanceof HttpException) {
       status = exception.getStatus();
@@ -43,7 +44,14 @@ export class AdminExceptionFilter extends BaseExceptionFilter {
       if (typeof body === 'string') {
         message = body;
       } else if (body && typeof body === 'object') {
-        const obj = body as { error?: unknown; message?: unknown };
+        const obj = body as {
+          code?: unknown;
+          error?: unknown;
+          message?: unknown;
+        };
+        if (typeof obj.code === 'string' && obj.code.length > 0) {
+          code = obj.code;
+        }
         if (
           typeof obj.error === 'string' &&
           obj.error.length > 0 &&
@@ -73,6 +81,8 @@ export class AdminExceptionFilter extends BaseExceptionFilter {
       );
     }
 
-    response.status(status).json({ error: message });
+    response
+      .status(status)
+      .json(code ? { code, error: message } : { error: message });
   }
 }

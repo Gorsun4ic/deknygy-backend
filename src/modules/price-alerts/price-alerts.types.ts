@@ -106,6 +106,55 @@ export interface PriceCheckCycleOptions {
   delayBetweenBooksMs?: number;
 }
 
+export type AlertEvaluationReason =
+  | 'invalid_price_range'
+  | 'missing_baseline_price'
+  | 'price_not_lower'
+  | 'below_drop_threshold'
+  | 'cooldown_active'
+  | 'price_drop_threshold_met'
+  | 'target_price_met'
+  | 'back_in_stock_available'
+  | 'unsupported_watch_type';
+
+export interface WatchAlertRuleEvaluation {
+  would_trigger: boolean;
+  reason: AlertEvaluationReason;
+  old_price: number | null;
+  new_price: number;
+  drop_amount: number | null;
+  drop_percent: number | null;
+  cooldown_ok: boolean;
+}
+
+export interface SimulateAlertInput {
+  user_id?: unknown;
+  book_id?: unknown;
+  simulated_price?: unknown;
+  watch_type?: unknown;
+  store_name?: unknown;
+  store_url?: unknown;
+  enqueue_alert?: unknown;
+}
+
+export interface SimulateAlertResponse {
+  dry_run: boolean;
+  would_trigger: boolean;
+  reason: AlertEvaluationReason;
+  watch_id: string;
+  old_price: number | null;
+  new_price: number;
+  drop_amount: number | null;
+  drop_percent: number | null;
+  cooldown_ok: boolean;
+  alert_log_id: string | null;
+}
+
+export interface DeleteAlertLogsResponse {
+  ok: true;
+  deleted_count: number;
+}
+
 export const DEFAULT_MAX_TRACKED_BOOKS_PER_USER = 5;
 export const DEFAULT_PRICE_CHECK_CRON = '0 */8 * * *';
 export const DEFAULT_PENDING_ALERTS_LIMIT = 50;
@@ -117,3 +166,5 @@ export const ALERT_COOLDOWN_MS = 24 * 60 * 60 * 1000;
 export const DEFAULT_DELAY_BETWEEN_BOOKS_MS = 250;
 export const PRICE_CHECK_LOCK_KEY = 'price_alerts:check_lock';
 export const PRICE_CHECK_LOCK_TTL_SECONDS = 1800;
+export const DEFAULT_SIMULATED_STORE_NAME = 'Simulated Store (TEST)';
+export const DEFAULT_SIMULATED_STORE_URL = 'https://yakaboo.ua';

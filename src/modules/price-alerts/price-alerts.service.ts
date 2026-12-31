@@ -22,6 +22,8 @@ import {
   DEFAULT_PENDING_ALERTS_LIMIT,
   DEFAULT_PRICE_CHECK_CRON,
   DEFAULT_PRICE_MAX_VALID,
+  DEFAULT_SIMULATED_STORE_NAME,
+  DEFAULT_SIMULATED_STORE_URL,
   MAX_PENDING_ALERTS_LIMIT,
   MIN_ABSOLUTE_PRICE_DROP_UAH,
   MIN_PERCENT_PRICE_DROP,
@@ -32,14 +34,18 @@ import {
   type AlertStatus,
   type CreateWatchInput,
   type DeactivateUserWatchesResponse,
+  type DeleteAlertLogsResponse,
   type DeleteWatchResponse,
   type PendingAlertItemResponse,
   type PriceCheckCycleOptions,
   type PriceCheckRunResponse,
   type PriceCheckRunStatus,
+  type SimulateAlertInput,
+  type SimulateAlertResponse,
   type UpdateAlertStatusInput,
   type UpdateAlertStatusResponse,
   type ValidInStockOffer,
+  type WatchAlertRuleEvaluation,
   type WatchGetListItemResponse,
   type WatchListItemResponse,
   type WatchType,
@@ -47,12 +53,21 @@ import {
 
 const MAX_ID_LENGTH = 128;
 const MAX_ERROR_MESSAGE_LENGTH = 500;
+const MAX_STORE_NAME_LENGTH = 128;
+const MAX_STORE_URL_LENGTH = 2048;
 const VALID_WATCH_TYPES = new Set<WatchType>(['price_drop', 'back_in_stock']);
 const VALID_UPDATE_STATUSES = new Set<AlertDeliveryUpdateStatus>([
   'sent',
   'blocked',
   'failed',
 ]);
+
+export interface WatchRuleCandidate {
+  watchType: string;
+  lastSeenPrice: number | null;
+  targetPrice: number | null;
+  lastNotifiedAt: Date | null;
+}
 
 export interface OfferCandidateLike {
   price: number;
@@ -154,6 +169,143 @@ export function isWithinCooldown(
     return false;
   }
   return now.getTime() - notifiedMs < cooldownMs;
+}
+
+function roundTwoDecimals(value: number): number {
+  return Math.round(value * 100) / 100;
+}
+
+/**
+ * Shared production rule evaluation used by both the scheduled price-check job
+ * and the admin simulation endpoint. Pure function with zero DB side effects.
+ */
+export function evaluateWatchAlertRule(
+  watch: WatchRuleCandidate,
+  candidatePrice: number,
+  now: Date,
+  maxValidPrice: number = DEFAULT_PRICE_MAX_VALID,
+): WatchAlertRuleEvaluation {
+  const cooldownOk = !isWithinCooldown(watch.lastNotifiedAt, now);
+
+  if (
+    typeof candidatePrice !== 'number' ||
+    !Number.isFinite(candidatePrice) ||
+    candidatePrice <= 0 ||
+    candidatePrice >= maxValidPrice
+  ) {
+    return {
+      would_trigger: false,
+      reason: 'invalid_price_range',
+      old_price: watch.watchType === 'price_drop' ? watch.lastSeenPrice : null,
+      new_price: candidatePrice,
+      drop_amount: null,
+      drop_percent: null,
+      cooldown_ok: cooldownOk,
+    };
+  }
+
+  if (watch.watchType === 'back_in_stock') {
+    return {
+      would_trigger: true,
+      reason: 'back_in_stock_available',
+      old_price: null,
+      new_price: candidatePrice,
+      drop_amount: null,
+      drop_percent: null,
+      cooldown_ok: cooldownOk,
+    };
+  }
+
+  if (watch.watchType !== 'price_drop') {
+    return {
+      would_trigger: false,
+      reason: 'unsupported_watch_type',
+      old_price: watch.lastSeenPrice,
+      new_price: candidatePrice,
+      drop_amount: null,
+      drop_percent: null,
+      cooldown_ok: cooldownOk,
+    };
+  }
+
+  if (
+    watch.lastSeenPrice === null ||
+    !Number.isFinite(watch.lastSeenPrice) ||
+    watch.lastSeenPrice <= 0
+  ) {
+    return {
+      would_trigger: false,
+      reason: 'missing_baseline_price',
+      old_price: null,
+      new_price: candidatePrice,
+      drop_amount: null,
+      drop_percent: null,
+      cooldown_ok: cooldownOk,
+    };
+  }
+
+  const rawDropAmount = watch.lastSeenPrice - candidatePrice;
+  const rawDropPercent = (rawDropAmount / watch.lastSeenPrice) * 100;
+  const dropAmount = roundTwoDecimals(rawDropAmount);
+  const dropPercent = roundTwoDecimals(rawDropPercent);
+
+  if (candidatePrice >= watch.lastSeenPrice) {
+    return {
+      would_trigger: false,
+      reason: 'price_not_lower',
+      old_price: watch.lastSeenPrice,
+      new_price: candidatePrice,
+      drop_amount: dropAmount,
+      drop_percent: dropPercent,
+      cooldown_ok: cooldownOk,
+    };
+  }
+
+  if (
+    !isMeaningfulPriceDrop(
+      watch.lastSeenPrice,
+      candidatePrice,
+      watch.targetPrice,
+    )
+  ) {
+    return {
+      would_trigger: false,
+      reason: 'below_drop_threshold',
+      old_price: watch.lastSeenPrice,
+      new_price: candidatePrice,
+      drop_amount: dropAmount,
+      drop_percent: dropPercent,
+      cooldown_ok: cooldownOk,
+    };
+  }
+
+  if (!cooldownOk) {
+    return {
+      would_trigger: false,
+      reason: 'cooldown_active',
+      old_price: watch.lastSeenPrice,
+      new_price: candidatePrice,
+      drop_amount: dropAmount,
+      drop_percent: dropPercent,
+      cooldown_ok: false,
+    };
+  }
+
+  const meetsStandardThreshold =
+    rawDropAmount >= MIN_ABSOLUTE_PRICE_DROP_UAH &&
+    rawDropPercent >= MIN_PERCENT_PRICE_DROP;
+
+  return {
+    would_trigger: true,
+    reason: meetsStandardThreshold
+      ? 'price_drop_threshold_met'
+      : 'target_price_met',
+    old_price: watch.lastSeenPrice,
+    new_price: candidatePrice,
+    drop_amount: dropAmount,
+    drop_percent: dropPercent,
+    cooldown_ok: true,
+  };
 }
 
 function sleep(ms: number): Promise<void> {
@@ -302,6 +454,11 @@ export class PriceAlertsService {
     if (raw === undefined || raw === null || raw === '') {
       return DEFAULT_PENDING_ALERTS_LIMIT;
     }
+    if (typeof raw !== 'string' && typeof raw !== 'number') {
+      throw new BadRequestException(
+        `Query param "limit" must be an integer between 1 and ${MAX_PENDING_ALERTS_LIMIT}`,
+      );
+    }
     const trimmed = String(raw).trim();
     if (!/^\d+$/.test(trimmed)) {
       throw new BadRequestException(
@@ -330,7 +487,9 @@ export class PriceAlertsService {
         'Field "status" must be one of: sent, blocked, failed',
       );
     }
-    const normalized = raw.status.trim().toLowerCase() as AlertDeliveryUpdateStatus;
+    const normalized = raw.status
+      .trim()
+      .toLowerCase() as AlertDeliveryUpdateStatus;
     if (!VALID_UPDATE_STATUSES.has(normalized)) {
       throw new BadRequestException(
         'Field "status" must be one of: sent, blocked, failed',
@@ -835,45 +994,41 @@ export class PriceAlertsService {
           }
 
           for (const watch of bookWatches) {
+            if (
+              watch.watchType === 'price_drop' &&
+              watch.lastSeenPrice === null
+            ) {
+              // Establish initial baseline without alerting if created without an initial price
+              await this.prisma.priceWatch.update({
+                where: { id: watch.id },
+                data: {
+                  initialPrice: watch.initialPrice ?? lowestValid.price,
+                  lastSeenPrice: lowestValid.price,
+                },
+              });
+              continue;
+            }
+
+            // Do NOT raise lastSeenPrice on temporary price increases; evaluate via shared rule function
+            const evaluation = evaluateWatchAlertRule(
+              watch,
+              lowestValid.price,
+              now,
+              maxValidPrice,
+            );
+            if (!evaluation.would_trigger) {
+              continue;
+            }
+
             if (watch.watchType === 'price_drop') {
-              if (watch.lastSeenPrice === null) {
-                // Establish initial baseline without alerting if created without an initial price
-                await this.prisma.priceWatch.update({
-                  where: { id: watch.id },
-                  data: {
-                    initialPrice: watch.initialPrice ?? lowestValid.price,
-                    lastSeenPrice: lowestValid.price,
-                  },
-                });
-                continue;
-              }
-
-              // Do NOT raise lastSeenPrice on temporary price increases
-              if (lowestValid.price >= watch.lastSeenPrice) {
-                continue;
-              }
-
-              const meetsDropRule = isMeaningfulPriceDrop(
-                watch.lastSeenPrice,
-                lowestValid.price,
-                watch.targetPrice,
-              );
-              if (!meetsDropRule) {
-                continue;
-              }
-
-              if (isWithinCooldown(watch.lastNotifiedAt, now)) {
-                continue;
-              }
-
               await this.prisma.priceAlertLog.create({
                 data: {
                   watchId: watch.id,
                   userId: watch.userId,
                   bookId: watch.bookId,
                   alertType: 'price_drop',
-                  oldPrice: watch.lastSeenPrice,
-                  newPrice: lowestValid.price,
+                  oldPrice: evaluation.old_price,
+                  newPrice: evaluation.new_price,
                   storeName: lowestValid.store_name,
                   storeUrl: lowestValid.store_url,
                   status: 'pending',
@@ -897,7 +1052,7 @@ export class PriceAlertsService {
                   bookId: watch.bookId,
                   alertType: 'back_in_stock',
                   oldPrice: null,
-                  newPrice: lowestValid.price,
+                  newPrice: evaluation.new_price,
                   storeName: lowestValid.store_name,
                   storeUrl: lowestValid.store_url,
                   status: 'pending',
@@ -978,7 +1133,9 @@ export class PriceAlertsService {
   /**
    * GET /api/admin/alerts/stats
    */
-  async getAdminStats(now: Date = new Date()): Promise<AdminAlertsStatsResponse> {
+  async getAdminStats(
+    now: Date = new Date(),
+  ): Promise<AdminAlertsStatsResponse> {
     const since24h = new Date(now.getTime() - 24 * 60 * 60 * 1000);
 
     const [
@@ -1032,6 +1189,171 @@ export class PriceAlertsService {
       blocked_during_alerts_24h: blockedDuringAlerts24h,
       last_run_at: this.lastRunAt,
       last_run_status: this.lastRunStatus,
+    };
+  }
+
+  private parseSimulatedPrice(raw: unknown): number {
+    if (typeof raw !== 'number' || !Number.isFinite(raw)) {
+      throw new BadRequestException(
+        'Field "simulated_price" must be a finite number',
+      );
+    }
+    return raw;
+  }
+
+  private parseOptionalBoolean(
+    raw: unknown,
+    fieldName: string,
+    defaultValue: boolean,
+  ): boolean {
+    if (raw === undefined || raw === null) {
+      return defaultValue;
+    }
+    if (typeof raw !== 'boolean') {
+      throw new BadRequestException(`Field "${fieldName}" must be a boolean`);
+    }
+    return raw;
+  }
+
+  private parseOptionalStoreName(raw: unknown): string {
+    if (raw === undefined || raw === null || raw === '') {
+      return DEFAULT_SIMULATED_STORE_NAME;
+    }
+    if (typeof raw !== 'string') {
+      throw new BadRequestException('Field "store_name" must be a string');
+    }
+    const trimmed = raw.trim();
+    if (trimmed.length === 0 || trimmed.length > MAX_STORE_NAME_LENGTH) {
+      throw new BadRequestException(
+        `Field "store_name" must be between 1 and ${MAX_STORE_NAME_LENGTH} characters`,
+      );
+    }
+    return trimmed;
+  }
+
+  private parseOptionalStoreUrl(raw: unknown): string {
+    if (raw === undefined || raw === null || raw === '') {
+      return DEFAULT_SIMULATED_STORE_URL;
+    }
+    if (typeof raw !== 'string') {
+      throw new BadRequestException('Field "store_url" must be a string');
+    }
+    const trimmed = raw.trim();
+    if (trimmed.length === 0 || trimmed.length > MAX_STORE_URL_LENGTH) {
+      throw new BadRequestException(
+        `Field "store_url" must be between 1 and ${MAX_STORE_URL_LENGTH} characters`,
+      );
+    }
+    let parsed: URL;
+    try {
+      parsed = new URL(trimmed);
+    } catch {
+      throw new BadRequestException(
+        'Field "store_url" must be a valid http or https URL',
+      );
+    }
+    if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
+      throw new BadRequestException(
+        'Field "store_url" must use http or https protocol',
+      );
+    }
+    return trimmed;
+  }
+
+  /**
+   * POST /api/admin/alerts/simulate
+   * Evaluates production alert rules in memory against an active PriceWatch.
+   * Never modifies Book, Offer, or PriceWatch records.
+   */
+  async simulateAlert(
+    input?: SimulateAlertInput,
+    now: Date = new Date(),
+  ): Promise<SimulateAlertResponse> {
+    const userId = this.parseRequiredStringId(input?.user_id, 'user_id');
+    const bookId = this.parseBookId(input?.book_id, 'book_id');
+    const simulatedPrice = this.parseSimulatedPrice(input?.simulated_price);
+    const watchType: WatchType =
+      this.parseOptionalWatchType(input?.watch_type) ?? 'price_drop';
+    const storeName = this.parseOptionalStoreName(input?.store_name);
+    const storeUrl = this.parseOptionalStoreUrl(input?.store_url);
+    const enqueueAlert = this.parseOptionalBoolean(
+      input?.enqueue_alert,
+      'enqueue_alert',
+      false,
+    );
+
+    const watch = await this.prisma.priceWatch.findUnique({
+      where: {
+        userId_bookId_watchType: {
+          userId,
+          bookId,
+          watchType,
+        },
+      },
+    });
+
+    if (!watch || !watch.isActive) {
+      throw new NotFoundException({
+        code: 'WATCH_NOT_FOUND',
+        message: 'Active price watch not found',
+      });
+    }
+
+    const evaluation = evaluateWatchAlertRule(
+      watch,
+      simulatedPrice,
+      now,
+      this.getPriceMaxValid(),
+    );
+
+    let alertLogId: string | null = null;
+    if (enqueueAlert && evaluation.would_trigger) {
+      const created = await this.prisma.priceAlertLog.create({
+        data: {
+          watchId: watch.id,
+          userId: watch.userId,
+          bookId: watch.bookId,
+          alertType: watchType,
+          oldPrice: evaluation.old_price,
+          newPrice: evaluation.new_price,
+          storeName,
+          storeUrl,
+          status: 'pending',
+        },
+      });
+      alertLogId = created.id;
+    }
+
+    return {
+      dry_run: !enqueueAlert,
+      would_trigger: evaluation.would_trigger,
+      reason: evaluation.reason,
+      watch_id: watch.id,
+      old_price: evaluation.old_price,
+      new_price: evaluation.new_price,
+      drop_amount: evaluation.drop_amount,
+      drop_percent: evaluation.drop_percent,
+      cooldown_ok: evaluation.cooldown_ok,
+      alert_log_id: alertLogId,
+    };
+  }
+
+  /**
+   * DELETE /api/admin/alerts/logs?user_id=<string>
+   * Deletes PriceAlertLog rows belonging only to the specified user_id.
+   */
+  async deleteAlertLogsForUser(
+    rawUserId: unknown,
+  ): Promise<DeleteAlertLogsResponse> {
+    const userId = this.parseRequiredStringId(rawUserId, 'user_id');
+
+    const result = await this.prisma.priceAlertLog.deleteMany({
+      where: { userId },
+    });
+
+    return {
+      ok: true,
+      deleted_count: result?.count ?? 0,
     };
   }
 }
