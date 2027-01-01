@@ -47,7 +47,7 @@ import {
   normalizeAuthorText,
 } from './catalog/author-catalog.service';
 import { SearchSynonymsService } from './catalog/search-synonyms.service';
-import { QueryNormalizer } from './utils/query-normalizer';
+import { QueryNormalizer, hasLatinCharacters } from './utils/query-normalizer';
 import { matchBooksPhonetically } from './utils/phonetic-matching.util';
 import {
   extractCanonicalQuerySpan,
@@ -55,6 +55,7 @@ import {
   sanitizeStoreSearchQuery,
   toPhoneticKey,
 } from './utils/phonetic.util';
+import { normalizeString } from './utils/normalizeString';
 import { normalizeIsbn } from './utils/isbn.util';
 import {
   applyMerchRankingPenalty,
@@ -483,6 +484,106 @@ export class BooksService {
   }
 
   /**
+   * Checks whether a candidate book strongly matches the user's query by TITLE
+   * while being written by a DIFFERENT author than a colliding Author table entry
+   * (e.g., query "гаррі поттер" matching J.K. Rowling's "Гаррі Поттер ..." vs.
+   * legal historian author "Harry Potter").
+   */
+  private isStrongTitleCollisionMatch(
+    book: IBookInfo,
+    query: string,
+    matchedAuthorCanonical: string,
+    matchedAlias: string | undefined,
+    allowMerch: boolean,
+  ): boolean {
+    if (!book?.title) return false;
+    if (!allowMerch && isMerchTitle(book.title)) return false;
+
+    // Books written by the matched author belong to the author side, not a title collision
+    if (
+      book.author &&
+      this.matchesCanonicalAuthor(
+        book.author,
+        matchedAuthorCanonical,
+        matchedAlias,
+      )
+    ) {
+      return false;
+    }
+
+    const queryPhon = toPhoneticKey(query);
+    const titlePhon = toPhoneticKey(book.title);
+    if (!queryPhon || !titlePhon || queryPhon.length < 4) {
+      return false;
+    }
+
+    if (
+      titlePhon === queryPhon ||
+      ` ${titlePhon} `.includes(` ${queryPhon} `)
+    ) {
+      return true;
+    }
+
+    return phoneticSimilarity(query, book.title) >= 0.72;
+  }
+
+  /**
+   * Estimates overall catalog/store signal strength for comparing author-only matches
+   * against competing title matches (distinct titles + in-stock offers + total offers).
+   */
+  private computeSearchSignalStrength(
+    books: IBookInfo[],
+    allowMerch: boolean,
+  ): number {
+    const nonMerch = allowMerch
+      ? books
+      : books.filter((b) => Boolean(b?.title) && !isMerchTitle(b.title));
+    if (nonMerch.length === 0) return 0;
+
+    const uniqueTitles = new Set(
+      nonMerch.map((b) => normalizeString(b.title)).filter(Boolean),
+    ).size;
+    const inStockOffers = nonMerch.filter((b) => b.available !== false).length;
+    return uniqueTitles * 2 + inStockOffers + nonMerch.length * 0.5;
+  }
+
+  /**
+   * Appends secondary author-collision offers below dominant title matches without duplicating URLs.
+   */
+  private appendAuthorCollisionCarryover(
+    primaryBooks: IBookInfo[],
+    authorCollisionBooks: IBookInfo[],
+  ): IBookInfo[] {
+    if (authorCollisionBooks.length === 0) {
+      return primaryBooks;
+    }
+    const seen = new Set<string>();
+    const out: IBookInfo[] = [];
+
+    for (const book of primaryBooks) {
+      const key =
+        this.canonicalizeOfferUrl(book.link) ||
+        (book.link || '').trim().toLowerCase();
+      if (key) seen.add(key);
+      out.push(book);
+    }
+
+    for (const book of authorCollisionBooks) {
+      const key =
+        this.canonicalizeOfferUrl(book.link) ||
+        (book.link || '').trim().toLowerCase();
+      if (key && seen.has(key)) continue;
+      if (key) seen.add(key);
+      out.push({
+        ...book,
+        _titleSimilarity: Math.min(book._titleSimilarity ?? 0.45, 0.45),
+      });
+    }
+
+    return out;
+  }
+
+  /**
    * Discovers a canonical spelling (e.g., "Intermezzo" for "інтермецо" or "Гаррі Поттер" for "гарі потер")
    * from candidate books when the canonical spelling differs from the user's raw/normalized query.
    */
@@ -577,6 +678,25 @@ export class BooksService {
     );
   }
 
+  private async resolveAndGroupBooksWithAliases(books: IBookInfo[]) {
+    if (!books || books.length === 0) {
+      return resolveAndGroupBooks(books);
+    }
+    const authorAliasMap =
+      this.authorCatalog &&
+      typeof this.authorCatalog.buildAuthorAliasMap === 'function'
+        ? await this.authorCatalog.buildAuthorAliasMap(
+            books.map((b) => b.author),
+          )
+        : undefined;
+    return resolveAndGroupBooks(
+      books,
+      authorAliasMap && authorAliasMap.size > 0
+        ? { authorAliasMap }
+        : undefined,
+    );
+  }
+
   private async saveBooks(
     books: IBookInfo[],
     queryId: number | null,
@@ -590,7 +710,7 @@ export class BooksService {
       await this.catalogCache.indexBooks(liveBooks, query, isbn);
     }
 
-    const cacheValue = resolveAndGroupBooks(books);
+    const cacheValue = await this.resolveAndGroupBooksWithAliases(books);
     if (cacheValue.length > 0) {
       try {
         await this.redisService.set(
@@ -1259,7 +1379,7 @@ export class BooksService {
         );
       }
 
-      const result = resolveAndGroupBooks(finalBooks);
+      const result = await this.resolveAndGroupBooksWithAliases(finalBooks);
       if (result.length > 0) {
         try {
           await this.redisService.set(
@@ -1301,117 +1421,255 @@ export class BooksService {
       ? await this.authorCatalog.resolveAuthorFromQuery(formattedQuery)
       : null;
 
-    // 3b. Dedicated Author-Only Search Path (skip title-cache and title-similarity filtering!)
+    // 3b. Dedicated Author-Only Search Path (with Author-vs-Title Collision Protection!)
+    //     Before locking into author-only mode, check whether the query ALSO has strong title
+    //     matches by other authors (e.g. "гаррі поттер" matching J.K. Rowling's books vs.
+    //     legal historian Harry Potter). If strong title matches exist, do NOT hijack the search:
+    //     fall through to title search and rank dominant title matches above the author collision.
+    let escapedAuthorOnlyCollision = false;
+    let authorCollisionCarryoverBooks: IBookInfo[] = [];
+    let preFetchedTitleCollisionBooks: IBookInfo[] = [];
+
     if (localAuthor?.isAuthorOnly) {
-      const authorDbBooks = await this.catalogCache.findBooksByAuthor(
-        localAuthor.author,
-        localAuthor.authorId,
-      );
-      const freshAuthorDbBooks = authorDbBooks.filter((b) => !b.isCachedPrice);
-      const freshAuthorStores = new Set(
-        freshAuthorDbBooks
-          .map((b) => (b.store || '').trim().toLowerCase())
-          .filter(Boolean),
-      );
-
-      let liveAuthorResults: IBookInfo[] = [];
-      const needsLiveFanOut =
-        freshAuthorDbBooks.length < 3 || freshAuthorStores.size < 2;
-
-      if (needsLiveFanOut) {
-        const authorStoreSummary = await callMultipleAPIsWithMeta(
+      const allowMerch = queryExplicitlyRequestsMerch(formattedQuery);
+      const [rawAuthorDbBooks, localTitleMeta] = await Promise.all([
+        this.catalogCache.findBooksByAuthor(
           localAuthor.author,
-          this.apiCalls,
-          API_TIMEOUT,
-          this.circuitBreaker,
+          localAuthor.authorId,
+        ),
+        typeof this.catalogCache.findLocalMatchMetadata === 'function'
+          ? this.catalogCache.findLocalMatchMetadata(formattedQuery)
+          : Promise.resolve({ books: [] as IBookInfo[] }),
+      ]);
+
+      const authorDbBooks = rawAuthorDbBooks.filter(
+        (b) =>
+          !b.author ||
+          this.matchesCanonicalAuthor(
+            b.author,
+            localAuthor.author,
+            localAuthor.matchedAlias,
+          ),
+      );
+
+      const localTitleCollisionBooks = (localTitleMeta.books || []).filter(
+        (book) =>
+          this.isStrongTitleCollisionMatch(
+            book,
+            formattedQuery,
+            localAuthor.author,
+            localAuthor.matchedAlias,
+            allowMerch,
+          ),
+      );
+
+      const authorDbSignal = this.computeSearchSignalStrength(
+        authorDbBooks,
+        allowMerch,
+      );
+      const localTitleSignal = this.computeSearchSignalStrength(
+        localTitleCollisionBooks,
+        allowMerch,
+      );
+
+      const hasLocalTitleCollision =
+        localTitleCollisionBooks.length > 0 &&
+        (localTitleSignal >= authorDbSignal ||
+          (localTitleCollisionBooks.length >= 2 &&
+            localTitleSignal >= authorDbSignal * 0.5));
+
+      if (hasLocalTitleCollision) {
+        this.logger.log(
+          `[AUTHOR/TITLE COLLISION] Query "${formattedQuery}" matched author "${localAuthor.author}" (signal=${authorDbSignal}) AND ${localTitleCollisionBooks.length} title books (signal=${localTitleSignal}). Switching to title-first merged search.`,
+        );
+        escapedAuthorOnlyCollision = true;
+        authorCollisionCarryoverBooks = authorDbBooks.map((book) => ({
+          ...book,
+          _titleSimilarity: 0.45,
+        }));
+      } else {
+        const freshAuthorDbBooks = authorDbBooks.filter(
+          (b) => !b.isCachedPrice,
+        );
+        const freshAuthorStores = new Set(
+          freshAuthorDbBooks
+            .map((b) => (b.store || '').trim().toLowerCase())
+            .filter(Boolean),
         );
 
-        liveAuthorResults = authorStoreSummary.resultsByStore
-          .flat()
-          .filter((book) =>
+        let liveAuthorResults: IBookInfo[] = [];
+        let liveTitleCollisionBooks: IBookInfo[] = [];
+        const needsLiveFanOut =
+          freshAuthorDbBooks.length < 3 || freshAuthorStores.size < 2;
+
+        if (needsLiveFanOut) {
+          const authorStoreSummary = await callMultipleAPIsWithMeta(
+            localAuthor.author,
+            this.apiCalls,
+            API_TIMEOUT,
+            this.circuitBreaker,
+          );
+
+          const rawLiveBooks = authorStoreSummary.resultsByStore.flat();
+          liveAuthorResults = rawLiveBooks.filter((book) =>
             this.matchesCanonicalAuthor(
               book.author,
               localAuthor.author,
               localAuthor.matchedAlias,
             ),
           );
-      }
-
-      const dedupedAuthorMap = new Map<string, IBookInfo>();
-      const addAuthorOffer = (book: IBookInfo) => {
-        if (!book?.link || !book?.title) return;
-        const key =
-          this.canonicalizeOfferUrl(book.link) ||
-          book.link.trim().toLowerCase();
-        const existing = dedupedAuthorMap.get(key);
-        if (!existing || (!book.isCachedPrice && existing.isCachedPrice)) {
-          dedupedAuthorMap.set(key, book);
-        }
-      };
-
-      // Live offers first, then local DB books (linked via BookAuthor / author field)
-      for (const book of liveAuthorResults) {
-        addAuthorOffer(book);
-      }
-      for (const book of authorDbBooks) {
-        addAuthorOffer(book);
-      }
-
-      const allowMerch = queryExplicitlyRequestsMerch(formattedQuery);
-      const scoredAuthorBooks = applyMerchRankingPenalty(
-        Array.from(dedupedAuthorMap.values()).map((book) => ({
-          ...book,
-          _titleSimilarity:
-            !allowMerch && isMerchTitle(book.title) ? 0.4 : 0.85,
-        })),
-        formattedQuery,
-      );
-
-      if (scoredAuthorBooks.length > 0) {
-        if (liveAuthorResults.length > 0) {
-          await this.saveBooks(
-            scoredAuthorBooks,
-            queryId,
-            cacheKey,
-            localAuthor.author,
+          liveTitleCollisionBooks = rawLiveBooks.filter((book) =>
+            this.isStrongTitleCollisionMatch(
+              book,
+              formattedQuery,
+              localAuthor.author,
+              localAuthor.matchedAlias,
+              allowMerch,
+            ),
           );
         }
-        const result = resolveAndGroupBooks(scoredAuthorBooks);
-        if (liveAuthorResults.length === 0 && result.length > 0) {
-          try {
-            await this.redisService.set(
-              cacheKey,
-              JSON.stringify(result),
-              CACHE_TTL,
-            );
-          } catch (error) {
-            this.logger.warn(
-              `Failed to cache author search result in Redis: ${error instanceof Error ? error.message : String(error)}`,
-            );
+
+        const dedupedAuthorMap = new Map<string, IBookInfo>();
+        const addAuthorOffer = (book: IBookInfo) => {
+          if (!book?.link || !book?.title) return;
+          const key =
+            this.canonicalizeOfferUrl(book.link) ||
+            book.link.trim().toLowerCase();
+          const existing = dedupedAuthorMap.get(key);
+          if (!existing || (!book.isCachedPrice && existing.isCachedPrice)) {
+            dedupedAuthorMap.set(key, book);
+          }
+        };
+
+        // Live offers first, then local DB books (linked via BookAuthor / author field)
+        for (const book of liveAuthorResults) {
+          addAuthorOffer(book);
+        }
+        for (const book of authorDbBooks) {
+          addAuthorOffer(book);
+        }
+
+        const combinedAuthorOffers = Array.from(dedupedAuthorMap.values());
+
+        // If the resolved author is in a different script (e.g. Cyrillic "гаррі поттер" -> Latin "Harry Potter")
+        // and deduplicated author offers are sparse, probe live stores with the user's cleaned query
+        // so an obscure foreign author never hides dominant local-script titles/series.
+        const isCrossScriptAuthor =
+          hasLatinCharacters(localAuthor.author) !==
+          hasLatinCharacters(formattedQuery);
+        if (
+          isCrossScriptAuthor &&
+          liveTitleCollisionBooks.length === 0 &&
+          combinedAuthorOffers.length <= 4
+        ) {
+          const titleProbeSummary = await callMultipleAPIsWithMeta(
+            formattedQuery,
+            this.apiCalls,
+            API_TIMEOUT,
+            this.circuitBreaker,
+          );
+          const rawProbeBooks = titleProbeSummary.resultsByStore.flat();
+          liveTitleCollisionBooks = rawProbeBooks.filter((book) =>
+            this.isStrongTitleCollisionMatch(
+              book,
+              formattedQuery,
+              localAuthor.author,
+              localAuthor.matchedAlias,
+              allowMerch,
+            ),
+          );
+        }
+
+        const combinedTitleCollision = [
+          ...liveTitleCollisionBooks,
+          ...localTitleCollisionBooks,
+        ];
+        const totalAuthorSignal = this.computeSearchSignalStrength(
+          combinedAuthorOffers,
+          allowMerch,
+        );
+        const totalTitleSignal = this.computeSearchSignalStrength(
+          combinedTitleCollision,
+          allowMerch,
+        );
+
+        const hasLiveTitleCollision =
+          combinedTitleCollision.length > 0 &&
+          (totalTitleSignal >= totalAuthorSignal ||
+            (combinedTitleCollision.length >= 2 &&
+              totalTitleSignal >= totalAuthorSignal * 0.5));
+
+        if (hasLiveTitleCollision) {
+          this.logger.log(
+            `[AUTHOR/TITLE COLLISION] Live probe for "${formattedQuery}" found ${combinedTitleCollision.length} title books (signal=${totalTitleSignal}) vs author "${localAuthor.author}" (signal=${totalAuthorSignal}). Switching to title-first merged search.`,
+          );
+          escapedAuthorOnlyCollision = true;
+          authorCollisionCarryoverBooks = combinedAuthorOffers.map((book) => ({
+            ...book,
+            _titleSimilarity: 0.45,
+          }));
+          preFetchedTitleCollisionBooks = liveTitleCollisionBooks;
+        } else {
+          const scoredAuthorBooks = applyMerchRankingPenalty(
+            combinedAuthorOffers.map((book) => ({
+              ...book,
+              _titleSimilarity:
+                !allowMerch && isMerchTitle(book.title) ? 0.4 : 0.85,
+            })),
+            formattedQuery,
+          );
+
+          if (scoredAuthorBooks.length > 0) {
+            if (liveAuthorResults.length > 0) {
+              await this.saveBooks(
+                scoredAuthorBooks,
+                queryId,
+                cacheKey,
+                localAuthor.author,
+              );
+            }
+            const result =
+              await this.resolveAndGroupBooksWithAliases(scoredAuthorBooks);
+            if (liveAuthorResults.length === 0 && result.length > 0) {
+              try {
+                await this.redisService.set(
+                  cacheKey,
+                  JSON.stringify(result),
+                  CACHE_TTL,
+                );
+              } catch (error) {
+                this.logger.warn(
+                  `Failed to cache author search result in Redis: ${error instanceof Error ? error.message : String(error)}`,
+                );
+              }
+            }
+            try {
+              await this.handleSearchLog(
+                result,
+                telegramId,
+                formattedQuery,
+                scoredAuthorBooks,
+                undefined,
+                liveAuthorResults.length === 0,
+                skipAnalytics,
+              );
+            } catch (error) {
+              this.logger.error(
+                `Failed to log search: ${error instanceof Error ? error.message : String(error)}.`,
+                error,
+              );
+            }
+            return { results: result, normalizedQuery: formattedQuery };
           }
         }
-        try {
-          await this.handleSearchLog(
-            result,
-            telegramId,
-            formattedQuery,
-            scoredAuthorBooks,
-            undefined,
-            liveAuthorResults.length === 0,
-            skipAnalytics,
-          );
-        } catch (error) {
-          this.logger.error(
-            `Failed to log search: ${error instanceof Error ? error.message : String(error)}.`,
-            error,
-          );
-        }
-        return { results: result, normalizedQuery: formattedQuery };
       }
     }
 
-    const effectiveTitleQuery = localAuthor?.title || formattedQuery;
-    const effectiveAuthor = localAuthor?.author;
+    const effectiveLocalAuthor = escapedAuthorOnlyCollision
+      ? null
+      : localAuthor;
+    const effectiveTitleQuery = effectiveLocalAuthor?.title || formattedQuery;
+    const effectiveAuthor = effectiveLocalAuthor?.author;
 
     // 4. Fresh Catalog Cache Hit (exact + phonetic + pg_trgm)
     //    Only short-circuit immediately on an exact same-script non-merch cache hit
@@ -1492,10 +1750,15 @@ export class BooksService {
           hasSufficientStoreCoverage;
 
         if (canServeFromCacheOnly) {
-          const catalogGrouped = resolveAndGroupBooks(matchedCatalog);
+          const finalCachedBooks = this.appendAuthorCollisionCarryover(
+            matchedCatalog,
+            authorCollisionCarryoverBooks,
+          );
+          const catalogGrouped =
+            await this.resolveAndGroupBooksWithAliases(finalCachedBooks);
           if (catalogGrouped.length > 0) {
             this.logger.log(
-              `[CATALOG CACHE HIT] Serving ${matchedCatalog.length} fresh catalog matches for "${formattedQuery}"`,
+              `[CATALOG CACHE HIT] Serving ${finalCachedBooks.length} fresh catalog matches for "${formattedQuery}"`,
             );
             try {
               await this.redisService.set(
@@ -1507,7 +1770,7 @@ export class BooksService {
                 catalogGrouped,
                 telegramId,
                 formattedQuery,
-                matchedCatalog,
+                finalCachedBooks,
                 undefined,
                 true,
                 skipAnalytics,
@@ -1545,7 +1808,7 @@ export class BooksService {
     );
 
     // 6. Branch A: Local Author + Title split locally (e.g., "коцюбинський інтермецо" -> author + "інтермецо")
-    if (localAuthor && !localAuthor.isAuthorOnly) {
+    if (effectiveLocalAuthor && !effectiveLocalAuthor.isAuthorOnly) {
       let canonicalTitleQuery =
         localMeta.correctedQuery ||
         localMeta.title ||
@@ -1557,8 +1820,8 @@ export class BooksService {
       }
       const storeSearchQuery =
         sanitizeStoreSearchQuery(
-          canonicalTitleQuery || localMeta.isbn || localAuthor.title,
-        ) || localAuthor.title;
+          canonicalTitleQuery || localMeta.isbn || effectiveLocalAuthor.title,
+        ) || effectiveLocalAuthor.title;
 
       // Skip re-querying stores that already have a fresh non-merch cached offer
       const storesToQuery = this.apiCalls.filter(
@@ -1593,7 +1856,7 @@ export class BooksService {
       // (e.g. "Intermezzo") from one store, automatically retry stores that returned 0 results!
       if (!canonicalTitleQuery) {
         const discoveredLiveCanonical = this.discoverCanonicalQueryFromResults(
-          localAuthor.title,
+          effectiveLocalAuthor.title,
           liveBuckets,
         );
         if (discoveredLiveCanonical) {
@@ -1622,7 +1885,7 @@ export class BooksService {
       }
 
       const staleForFailed = await this.catalogCache.findFallbackForStores(
-        localAuthor.title,
+        effectiveLocalAuthor.title,
         storeSummary.failedStores,
         localMeta.isbn,
       );
@@ -1638,9 +1901,9 @@ export class BooksService {
       );
 
       const matchedBooks = this.matchBooksWithPhoneticFallback(
-        localAuthor.title,
+        effectiveLocalAuthor.title,
         mergedWithLocal,
-        localAuthor.author,
+        effectiveLocalAuthor.author,
         canonicalTitleQuery || localMeta.title,
         formattedQuery,
       );
@@ -1655,7 +1918,7 @@ export class BooksService {
         );
         const endTime = Date.now();
         this.logger.log(`Time taken (local author): ${endTime - startTime}ms`);
-        const result = resolveAndGroupBooks(matchedBooks);
+        const result = await this.resolveAndGroupBooksWithAliases(matchedBooks);
 
         try {
           await this.handleSearchLog(
@@ -1773,7 +2036,9 @@ export class BooksService {
       this.mergeWithCachedFallback(
         this.mergeWithCachedFallback(
           this.mergeWithCachedFallback(
-            combinedLiveByStore,
+            preFetchedTitleCollisionBooks.length > 0
+              ? [...combinedLiveByStore, preFetchedTitleCollisionBooks]
+              : combinedLiveByStore,
             freshCarryoverBooks,
           ),
           staleForFailedStores,
@@ -1792,6 +2057,13 @@ export class BooksService {
         : localMeta.title,
       formattedQuery,
     );
+
+    if (authorCollisionCarryoverBooks.length > 0 && fuzzyBooks.length > 0) {
+      fuzzyBooks = this.appendAuthorCollisionCarryover(
+        fuzzyBooks,
+        authorCollisionCarryoverBooks,
+      );
+    }
 
     // 8. Secondary Fallback: Yakaboo author lookup ONLY when local author catalog missed AND direct search returned 0 results
     if (fuzzyBooks.length === 0 && !localAuthor) {
@@ -1828,7 +2100,8 @@ export class BooksService {
             this.logger.log(
               `Time taken (yakaboo author fallback): ${endTime - startTime}ms`,
             );
-            const result = resolveAndGroupBooks(rankedAuthorsBooks);
+            const result =
+              await this.resolveAndGroupBooksWithAliases(rankedAuthorsBooks);
 
             try {
               await this.handleSearchLog(
@@ -1873,7 +2146,7 @@ export class BooksService {
       }
     }
 
-    const result = resolveAndGroupBooks(fuzzyBooks);
+    const result = await this.resolveAndGroupBooksWithAliases(fuzzyBooks);
 
     // 10. Keyboard Layout Auto-Fix Fallback (EN QWERTY -> UA ЙЦУКЕН) on 0 results
     if (result.length === 0 && !isLayoutRetry && normalized.layoutFallback) {

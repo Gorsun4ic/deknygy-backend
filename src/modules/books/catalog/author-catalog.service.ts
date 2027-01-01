@@ -640,4 +640,82 @@ export class AuthorCatalogService {
 
     return null;
   }
+
+  /**
+   * Builds a lookup map of normalizedName & phoneticKey -> canonical authorId for a batch of
+   * raw author names using a single local AuthorAlias query. Used by deduplication to equate
+   * aliases/pseudonyms/bilingual spellings linked to the same Author row.
+   */
+  async buildAuthorAliasMap(
+    rawAuthors: Array<string | null | undefined>,
+  ): Promise<Map<string, number>> {
+    const aliasMap = new Map<string, number>();
+    if (
+      !rawAuthors ||
+      rawAuthors.length < 2 ||
+      typeof this.prisma.authorAlias?.findMany !== 'function'
+    ) {
+      return aliasMap;
+    }
+
+    const normalizedSet = new Set<string>();
+    const phoneticSet = new Set<string>();
+
+    for (const raw of rawAuthors) {
+      if (!raw || typeof raw !== 'string') continue;
+      const parts = raw
+        .split(/[,;&/]|\s+(?:та|and)\s+/iu)
+        .map((p) => p.trim())
+        .filter(Boolean);
+      for (const part of parts) {
+        const norm = normalizeAuthorText(part);
+        const phon = toPhoneticKey(part);
+        if (norm.length >= 2) normalizedSet.add(norm);
+        if (phon.length >= 3) phoneticSet.add(phon);
+      }
+    }
+
+    if (normalizedSet.size < 2 && phoneticSet.size < 2) {
+      return aliasMap;
+    }
+
+    try {
+      const matches = await this.prisma.authorAlias.findMany({
+        where: {
+          OR: [
+            ...(normalizedSet.size > 0
+              ? [{ normalizedName: { in: Array.from(normalizedSet) } }]
+              : []),
+            ...(phoneticSet.size > 0
+              ? [{ phoneticKey: { in: Array.from(phoneticSet) } }]
+              : []),
+          ],
+        },
+        select: {
+          authorId: true,
+          normalizedName: true,
+          phoneticKey: true,
+        },
+        take: 200,
+      });
+
+      if (Array.isArray(matches)) {
+        for (const row of matches) {
+          if (typeof row?.authorId !== 'number') continue;
+          if (row.normalizedName) {
+            aliasMap.set(row.normalizedName, row.authorId);
+          }
+          if (row.phoneticKey) {
+            aliasMap.set(row.phoneticKey, row.authorId);
+          }
+        }
+      }
+    } catch (error) {
+      this.logger.warn(
+        `Author alias map lookup skipped: ${error instanceof Error ? error.message : String(error)}`,
+      );
+    }
+
+    return aliasMap;
+  }
 }

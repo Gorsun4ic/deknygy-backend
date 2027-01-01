@@ -6,6 +6,7 @@ import { removeSalePrefix } from 'src/modules/common/utils/removeSalePrefix';
 import { mergeGroups } from './mergeGroups';
 import { normalizeString } from '../../utils/normalizeString';
 import { MIN_TITLE_SUBSTRING_THRESHOLD } from '../../constants/fuzzy-thresholds';
+import { extractExplicitBookNumber } from './dedup-matcher.util';
 
 /*
  * Merges groups that share the same normalized title but have a substring match.
@@ -29,11 +30,25 @@ export const mergeTitleSubstring = (
     toProcess.delete(sourceKey); // Remove the key from the set to prevent processing it again
     const [sourceTitle, sourceAuthor] = sourceKey.split('___'); // Split the key into title and author parts, sourceAuthor might be undefined
     const sourceTitleWithoutSalePrefix = removeSalePrefix(sourceTitle);
+    const sourceBookNum = extractExplicitBookNumber(sourceTitle);
 
     // Step 2: Iterate over the remaining keys in the set to find potential matches
     for (const destKey of toProcess) {
       const [destTitle, destAuthor] = destKey.split('___'); // Split the key into title and author parts, destAuthor might be undefined
       const destTitleWithoutSalePrefix = removeSalePrefix(destTitle);
+      const destBookNum = extractExplicitBookNumber(destTitle);
+
+      // Hard rule: never merge books with conflicting explicit book numbers (e.g. Книга 1 vs Книга 2)
+      // or an unnumbered title with a sequel (book number >= 2)
+      if (
+        (sourceBookNum !== null &&
+          destBookNum !== null &&
+          sourceBookNum !== destBookNum) ||
+        (sourceBookNum === null && destBookNum !== null && destBookNum >= 2) ||
+        (destBookNum === null && sourceBookNum !== null && sourceBookNum >= 2)
+      ) {
+        continue;
+      }
 
       const sourceCoreTitle = getCoreTitle(sourceTitleWithoutSalePrefix);
       const destCoreTitle = getCoreTitle(destTitleWithoutSalePrefix);
@@ -52,34 +67,33 @@ export const mergeTitleSubstring = (
       // Calculate similarity first (needed for substring validation)
       const similarity = stringSimilarity(sourceCoreTitle, destCoreTitle);
 
+      // Protection against over-merging compilations (e.g. "Культурологія" vs
+      // "Культурологія. Де шукати наших історичних традицій. Дух нашої давнини"):
+      // Never merge when neither title has a matching book number and one adds >= 3 extra words.
+      const sourceWords = sourceCoreTitle.trim().split(/\s+/).filter(Boolean);
+      const destWords = destCoreTitle.trim().split(/\s+/).filter(Boolean);
+      const extraWordsCount = Math.abs(sourceWords.length - destWords.length);
+      const hasMatchingBookNumber =
+        sourceBookNum !== null &&
+        destBookNum !== null &&
+        sourceBookNum === destBookNum;
+
+      if (!hasMatchingBookNumber && extraWordsCount >= 3) {
+        continue;
+      }
+
       // Only consider it a substring match if:
       // 1. Lengths are different
       // 2. Longer starts with shorter (in normalized form)
       // 3. Length difference is significant (>= 3 chars)
       // 4. Similarity is high enough (prevents merging different words like "інститут" vs "інститутка")
-      //    This ensures substring matches are actually related titles, not just word prefixes
       const isSubstring =
         sourceCoreTitle.length !== destCoreTitle.length &&
         longer.startsWith(shorter) &&
         lengthDiff >= 3 &&
         similarity >= threshold;
 
-      // Also check if first 2 words match (for normalized titles without punctuation)
-      // But only if one title is significantly longer (indicating subtitle/description)
-      const sourceWords = sourceCoreTitle.trim().split(/\s+/);
-      const destWords = destCoreTitle.trim().split(/\s+/);
-      const minWords = Math.min(sourceWords.length, destWords.length);
-      const maxWords = Math.max(sourceWords.length, destWords.length);
-      const hasSignificantLengthDifference = maxWords > minWords * 1.5; // One is 50% longer
-      // Check if first 2 words match (core title match)
-      const firstWordsMatch =
-        minWords >= 2 &&
-        hasSignificantLengthDifference &&
-        sourceWords[0] === destWords[0] &&
-        sourceWords[1] === destWords[1];
-
-      const areTitlesTheSame =
-        isSubstring || firstWordsMatch || similarity >= threshold;
+      const areTitlesTheSame = isSubstring || similarity >= threshold;
       const areAuthorsPresent = sourceAuthor && destAuthor; // Check if both authors are present
       const authorSimilarity = areAuthorsPresent
         ? stringSimilarity(

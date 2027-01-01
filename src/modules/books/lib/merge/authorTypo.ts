@@ -5,6 +5,7 @@ import { getKeys } from '../../utils/getKeys';
 import { getGroupLength } from '../../utils/getGroupLength';
 import { mergeGroups } from './mergeGroups';
 import { AUTHOR_TYPO_MERGING_THRESHOLD } from '../../constants/fuzzy-thresholds';
+import { extractExplicitBookNumber } from './dedup-matcher.util';
 
 /**
  * Merges groups that share the same normalized title but have slightly different
@@ -26,10 +27,24 @@ export const mergeAuthorTypoGroups = (
     const sourceKey = [...toProcess][0]; // Get the first key from the set
     toProcess.delete(sourceKey); // Remove the key from the set to prevent processing it again
     const [sourceTitle, sourceAuthor] = sourceKey.split('___'); // Split the key into title and author parts, sourceAuthor might be undefined
+    const sourceBookNum = extractExplicitBookNumber(sourceTitle);
 
     // Step 2: Iterate over the remaining keys in the set to find potential matches
     for (const destKey of toProcess) {
       const [destTitle, destAuthor] = destKey.split('___'); // Split the key into title and author parts, destAuthor might be undefined
+      const destBookNum = extractExplicitBookNumber(destTitle);
+
+      // Hard rule: never merge books with conflicting explicit book numbers (e.g., Книга 1 vs Книга 2)
+      // or an unnumbered title with a sequel (book number >= 2)
+      if (
+        (sourceBookNum !== null &&
+          destBookNum !== null &&
+          sourceBookNum !== destBookNum) ||
+        (sourceBookNum === null && destBookNum !== null && destBookNum >= 2) ||
+        (destBookNum === null && sourceBookNum !== null && sourceBookNum >= 2)
+      ) {
+        continue;
+      }
 
       // Calculate author similarity (0 if one or both are missing)
       const areAuthorsPresent = sourceAuthor && destAuthor; // Check if both authors are present
