@@ -9,10 +9,11 @@ export interface IBookInfo {
   id?: string | null;
   title: string;
   author: string | null;
-  price: number;
+  price: number | null;
   link: string;
   store: string;
   available?: boolean;
+  in_stock?: boolean;
   format: FormatType;
   isbn?: string | null;
   publisher?: string | null;

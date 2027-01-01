@@ -13,6 +13,10 @@ import { normalizeAuthorText } from '../../catalog/author-catalog.service';
 import { getKeys } from '../../utils/getKeys';
 import { getGroupLength } from '../../utils/getGroupLength';
 import { mergeGroups } from './mergeGroups';
+import {
+  normalizeOfferPrice,
+  resolveOfferInStock,
+} from '../../utils/publisher-enrichment.util';
 
 const IGNORED_AUTHORS = new Set([
   'невідомий',
@@ -604,32 +608,34 @@ function pickMergeWinner(
 }
 
 /**
- * Sorts offers in-place ascending by valid in-stock price:
- * 1. Explicit in-stock (available === true) before omitted (undefined) before out-of-stock (false)
- * 2. Valid positive finite prices (> 0) before zero/missing prices
- * 3. Ascending numeric price
+ * Sorts offers in-place consistently:
+ * 1. Valid in-stock offers with price > 0 first (ascending by price)
+ * 2. Out-of-stock offers with price > 0 (ascending by price)
+ * 3. In-stock offers with price: null
+ * 4. Out-of-stock offers with price: null
  */
 export function sortOffersByInStockPrice(offers: IBookInfo[]): IBookInfo[] {
-  const inStockRank = (offer: IBookInfo): number => {
-    if (offer.available === true) return 2;
-    if (offer.available === undefined) return 1;
-    return 0;
+  const getTier = (offer: IBookInfo): number => {
+    const inStock = resolveOfferInStock(offer);
+    const validPrice = normalizeOfferPrice(offer.price);
+    if (inStock && validPrice !== null) return 0;
+    if (!inStock && validPrice !== null) return 1;
+    if (inStock && validPrice === null) return 2;
+    return 3;
   };
 
   return offers.sort((a, b) => {
-    const stockDiff = inStockRank(b) - inStockRank(a);
-    if (stockDiff !== 0) {
-      return stockDiff;
+    const tierDiff = getTier(a) - getTier(b);
+    if (tierDiff !== 0) {
+      return tierDiff;
     }
 
-    const aPrice = Number.isFinite(a.price) ? a.price : 0;
-    const bPrice = Number.isFinite(b.price) ? b.price : 0;
-    const aPos = aPrice > 0;
-    const bPos = bPrice > 0;
-    if (aPos !== bPos) {
-      return aPos ? -1 : 1;
+    const aPrice = normalizeOfferPrice(a.price);
+    const bPrice = normalizeOfferPrice(b.price);
+    if (aPrice !== null && bPrice !== null) {
+      return aPrice - bPrice;
     }
-    return aPrice - bPrice;
+    return 0;
   });
 }
 

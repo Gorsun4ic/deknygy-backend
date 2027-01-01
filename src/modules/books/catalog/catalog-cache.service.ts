@@ -18,6 +18,11 @@ import {
   isMerchTitle,
   queryExplicitlyRequestsMerch,
 } from '../utils/merch-penalty.util';
+import {
+  enrichPublishers,
+  normalizeOfferPrice,
+  normalizePublisherName,
+} from '../utils/publisher-enrichment.util';
 
 export interface CachedCatalogEntry extends IBookInfo {
   updatedAt: string;
@@ -86,16 +91,18 @@ export class CatalogCacheService {
     entry: CachedCatalogEntry,
     markAsCachedFallback: boolean,
   ): IBookInfo {
+    const inStock = Boolean(entry.in_stock ?? entry.available);
     const book: IBookInfo = {
       title: entry.title,
       author: entry.author,
-      price: entry.price,
+      price: normalizeOfferPrice(entry.price),
       link: entry.link,
       store: entry.store,
-      available: entry.available,
+      available: inStock,
+      in_stock: inStock,
       format: entry.format,
       isbn: entry.isbn ?? null,
-      publisher: entry.publisher ?? null,
+      publisher: normalizePublisherName(entry.publisher),
     };
 
     if (markAsCachedFallback) {
@@ -124,18 +131,20 @@ export class CatalogCacheService {
     }
 
     const nowIso = new Date().toISOString();
-    const entries: CachedCatalogEntry[] = books
+    const enrichedBooks = enrichPublishers(books);
+    const entries: CachedCatalogEntry[] = enrichedBooks
       .filter((b) => Boolean(b.link && b.title))
       .map((b) => ({
         title: b.title,
         author: b.author ?? null,
-        price: b.price,
+        price: normalizeOfferPrice(b.price),
         link: b.link,
         store: b.store,
         available: b.available ?? true,
+        in_stock: b.in_stock ?? b.available ?? true,
         format: b.format || 1,
         isbn: normalizeIsbn(b.isbn),
-        publisher: b.publisher ?? null,
+        publisher: normalizePublisherName(b.publisher),
         updatedAt: b.cachedAt ?? nowIso,
       }));
 
@@ -190,9 +199,36 @@ export class CatalogCacheService {
       byLink.set(item.link, item);
     }
     for (const item of incoming) {
-      byLink.set(item.link, item);
+      const prev = byLink.get(item.link);
+      byLink.set(item.link, {
+        ...item,
+        isbn: normalizeIsbn(item.isbn) ?? normalizeIsbn(prev?.isbn) ?? null,
+        publisher:
+          normalizePublisherName(item.publisher) ??
+          normalizePublisherName(prev?.publisher) ??
+          null,
+        author: item.author || prev?.author || null,
+      });
     }
-    return Array.from(byLink.values());
+
+    const merged = Array.from(byLink.values());
+    const publisherByIsbn = new Map<string, string>();
+    for (const entry of merged) {
+      const cleanIsbn = normalizeIsbn(entry.isbn);
+      const cleanPub = normalizePublisherName(entry.publisher);
+      if (cleanIsbn && cleanPub && !publisherByIsbn.has(cleanIsbn)) {
+        publisherByIsbn.set(cleanIsbn, cleanPub);
+      }
+    }
+
+    return merged.map((entry) => {
+      if (entry.publisher) return entry;
+      const cleanIsbn = normalizeIsbn(entry.isbn);
+      if (cleanIsbn && publisherByIsbn.has(cleanIsbn)) {
+        return { ...entry, publisher: publisherByIsbn.get(cleanIsbn) ?? null };
+      }
+      return entry;
+    });
   }
 
   /**
@@ -636,13 +672,14 @@ export class CatalogCacheService {
       return {
         title: book.title,
         author: book.author ?? null,
-        price: latestPrice?.price ?? 0,
+        price: normalizeOfferPrice(latestPrice?.price),
         link: book.link,
         store: book.store?.title ?? 'Unknown',
         available: book.available,
+        in_stock: book.available,
         format: FORMAT_TITLE_TO_CODE[book.format?.title ?? 'Physical'] ?? 1,
         isbn: book.isbn ?? null,
-        publisher: book.publisher ?? null,
+        publisher: normalizePublisherName(book.publisher),
         updatedAt,
       };
     });

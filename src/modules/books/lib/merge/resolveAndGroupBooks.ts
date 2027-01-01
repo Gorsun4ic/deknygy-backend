@@ -13,16 +13,21 @@ import {
   mergeSmartDuplicateGroups,
   sortOffersByInStockPrice,
 } from './dedup-matcher.util';
+import {
+  enrichPublishers,
+  normalizeOfferForResponse,
+} from '../../utils/publisher-enrichment.util';
 
 export interface ResolveAndGroupOptions {
   authorAliasMap?: Map<string, number>;
+  publisherByIsbn?: Map<string, string>;
 }
 
 /**
  * Main function to process a list of book records, group them by normalized title
  * and author, and then merge related groups based on similarity rules.
  * @param books An array of raw IBookInfo objects.
- * @param options Optional grouping/deduplication configuration (e.g. canonical authorAliasMap).
+ * @param options Optional grouping/deduplication configuration (e.g. canonical authorAliasMap, publisherByIsbn).
  * @returns An array of final, de-duplicated book groups, keyed by the selected display title.
  */
 export function resolveAndGroupBooks(
@@ -33,9 +38,10 @@ export function resolveAndGroupBooks(
   { books: Record<Exclude<FormatType, 0>, IBookInfo[]>; similarity: number }
 >[] {
   const tempMap: TempMap = {};
+  const enrichedBooks = enrichPublishers(books, options?.publisherByIsbn);
 
   // 1. Initial Grouping Pass
-  for (const book of books) {
+  for (const book of enrichedBooks) {
     // Create a single key for the book (using the full author string)
     const key = createGroupingKey(book);
     const currentBookSimilarity = book._titleSimilarity ?? 0;
@@ -71,10 +77,15 @@ export function resolveAndGroupBooks(
     { books: Record<Exclude<FormatType, 0>, IBookInfo[]>; similarity: number }
   >[] = [];
   for (const group of Object.values(tempMap)) {
-    // Sort offers within each format bucket ascending by valid in-stock price
+    // Normalize every offer (publisher, in_stock, price: number | null, format) and sort ascending by valid in-stock price
     for (const formatType of [1, 2, 3] as const) {
-      if (group.formats[formatType]?.length > 1) {
-        sortOffersByInStockPrice(group.formats[formatType]);
+      if (group.formats[formatType]?.length > 0) {
+        group.formats[formatType] = group.formats[formatType].map((offer) =>
+          normalizeOfferForResponse(offer),
+        );
+        if (group.formats[formatType].length > 1) {
+          sortOffersByInStockPrice(group.formats[formatType]);
+        }
       }
     }
 
