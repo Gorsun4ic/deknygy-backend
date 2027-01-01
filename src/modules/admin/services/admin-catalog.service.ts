@@ -20,6 +20,11 @@ import { normalizeIsbn } from '../../books/utils/isbn.util';
 import { normalizeString } from '../../books/utils/normalizeString';
 import { matchBooksPhonetically } from '../../books/utils/phonetic-matching.util';
 import { toPhoneticKey } from '../../books/utils/phonetic.util';
+import {
+  canonicalizeOfferUrl,
+  compareOffersPaperFirst,
+  computePaperFirstMinPrice,
+} from '../../books/utils/offer-format.util';
 import { type IBookInfo } from '../../common/interfaces/api/book.info';
 import { randomUUID } from 'crypto';
 import { PrismaService } from '../../prisma/prisma.service';
@@ -296,7 +301,10 @@ function cleanOptionalIsbn(isbn: string | null | undefined): string | null {
 }
 
 function normalizeBookLink(link: string | null | undefined): string {
-  return (link ?? '').trim().replace(/\/+$/, '').toLowerCase();
+  return (
+    canonicalizeOfferUrl(link) ||
+    (link ?? '').trim().replace(/\/+$/, '').toLowerCase()
+  );
 }
 
 function getLatestOfferTimestamp(row: {
@@ -314,11 +322,9 @@ function computeMinPrice(offers: CatalogBookOffer[]): number | null {
   if (offers.length === 0) {
     return null;
   }
-  const positivePrices = offers
-    .map((o) => o.price)
-    .filter((p) => Number.isFinite(p) && p > 0);
-  if (positivePrices.length > 0) {
-    return Math.min(...positivePrices);
+  const paperFirst = computePaperFirstMinPrice(offers);
+  if (paperFirst !== null) {
+    return paperFirst;
   }
   const finitePrices = offers
     .map((o) => o.price)
@@ -328,16 +334,9 @@ function computeMinPrice(offers: CatalogBookOffer[]): number | null {
 
 function sortOffers(offers: CatalogBookOffer[]): CatalogBookOffer[] {
   return [...offers].sort((a, b) => {
-    if (a.in_stock !== b.in_stock) {
-      return a.in_stock ? -1 : 1;
-    }
-    const aPos = a.price > 0;
-    const bPos = b.price > 0;
-    if (aPos !== bPos) {
-      return aPos ? -1 : 1;
-    }
-    if (a.price !== b.price) {
-      return a.price - b.price;
+    const paperFirstDiff = compareOffersPaperFirst(a, b);
+    if (paperFirstDiff !== 0) {
+      return paperFirstDiff;
     }
     return b.updated_at.localeCompare(a.updated_at);
   });

@@ -43,6 +43,16 @@ import {
   normalizePublisherName,
   resolveOfferInStock,
 } from './utils/publisher-enrichment.util';
+import {
+  canonicalFormatToCode,
+  canonicalizeOfferUrl as canonicalizeSharedOfferUrl,
+  classifyOfferFormat,
+  compareOffersPaperFirst,
+  computePaperFirstMinPrice,
+  deduplicateOffersByCanonicalUrl,
+  formatCodeToCanonicalFormat,
+  resolveFormatConflict,
+} from './utils/offer-format.util';
 import { fuzzyMatching } from './lib/fuzzy-filtering/fuzzyMatching';
 import { getTitleWithoutAuthor } from './lib/getTitleWithoutAuthor';
 import { type ApiCall } from './interfaces/services.type';
@@ -290,37 +300,7 @@ export class BooksService {
   }
 
   private canonicalizeOfferUrl(url: string | null | undefined): string {
-    if (!url || typeof url !== 'string') {
-      return '';
-    }
-    const trimmed = url.trim();
-    if (!trimmed) {
-      return '';
-    }
-    try {
-      const parsed = new URL(trimmed);
-      const keysToRemove: string[] = [];
-      parsed.searchParams.forEach((_value, key) => {
-        const lower = key.toLowerCase();
-        if (
-          lower.startsWith('utm_') ||
-          lower === 'fbclid' ||
-          lower === 'gclid' ||
-          lower === 'yclid' ||
-          lower === 'ref'
-        ) {
-          keysToRemove.push(key);
-        }
-      });
-      for (const key of keysToRemove) {
-        parsed.searchParams.delete(key);
-      }
-      const normalizedPath = parsed.pathname.replace(/\/+$/, '') || '/';
-      const query = parsed.searchParams.toString();
-      return `${parsed.protocol.toLowerCase()}//${parsed.host.toLowerCase()}${normalizedPath}${query ? `?${query}` : ''}`;
-    } catch {
-      return trimmed.replace(/\/+$/, '').toLowerCase();
-    }
+    return canonicalizeSharedOfferUrl(url);
   }
 
   private async callSingleStoreWithTimeout(
@@ -384,11 +364,14 @@ export class BooksService {
       const urlKey = this.canonicalizeOfferUrl(book.link) || book.link.trim();
       const dedupeKey = `${storeKey}::${urlKey}`;
 
+      const classifiedFormat = classifyOfferFormat(book);
       const enriched: IsbnOfferCandidate = {
         ...candidate,
         book: {
           ...book,
           isbn: bookIsbn ?? detectedIsbn,
+          format: canonicalFormatToCode(classifiedFormat),
+          publisher: normalizePublisherName(book.publisher),
         },
       };
 
@@ -401,6 +384,16 @@ export class BooksService {
       const existingExactIsbn =
         normalizeIsbn(existing.book.isbn) === detectedIsbn;
       const incomingExactIsbn = bookIsbn === detectedIsbn;
+      const resolvedFormatCode = canonicalFormatToCode(
+        resolveFormatConflict(
+          classifyOfferFormat(existing.book),
+          classifiedFormat,
+        ),
+      );
+      const preservedPublisher =
+        normalizePublisherName(existing.book.publisher) ??
+        normalizePublisherName(enriched.book.publisher) ??
+        null;
 
       const shouldReplace =
         enriched.priority > existing.priority ||
@@ -415,7 +408,27 @@ export class BooksService {
               Boolean(existing.book.isCachedPrice))));
 
       if (shouldReplace) {
-        bestByKey.set(dedupeKey, enriched);
+        bestByKey.set(dedupeKey, {
+          ...enriched,
+          book: {
+            ...enriched.book,
+            format: resolvedFormatCode,
+            publisher:
+              normalizePublisherName(enriched.book.publisher) ??
+              preservedPublisher,
+          },
+        });
+      } else {
+        bestByKey.set(dedupeKey, {
+          ...existing,
+          book: {
+            ...existing.book,
+            format: resolvedFormatCode,
+            publisher:
+              normalizePublisherName(existing.book.publisher) ??
+              preservedPublisher,
+          },
+        });
       }
     }
 
@@ -913,41 +926,45 @@ export class BooksService {
           2: [],
           3: [],
         };
-        const rawGroupOffers: Array<{
-          formatType: 1 | 2 | 3;
-          book: IBookInfo;
-        }> = [];
+        const rawGroupOffers: IBookInfo[] = [];
 
         for (const formatType of [1, 2, 3] as const) {
           const formatBooks = groupData.books[formatType] || [];
           for (const book of formatBooks) {
-            rawGroupOffers.push({ formatType, book });
+            const resolvedNumericId = book.link
+              ? (idByLink.get(book.link) ?? idByLink.get(book.link.trim()))
+              : undefined;
+            const resolvedId =
+              resolvedNumericId !== undefined
+                ? String(resolvedNumericId)
+                : (book.id ?? null);
+            rawGroupOffers.push({
+              ...book,
+              id: resolvedId,
+              format: book.format || formatType,
+            });
           }
         }
 
-        const publisherEnriched = enrichPublishers(
-          rawGroupOffers.map((item) => item.book),
-        );
-        const allEnrichedOffers: IBookInfo[] = [];
+        const publisherEnriched = enrichPublishers(rawGroupOffers);
+        const dedupedOffers = deduplicateOffersByCanonicalUrl(
+          publisherEnriched,
+        ).map((book) => {
+          const normalized = normalizeOfferForResponse(book);
+          const resolvedCode = canonicalFormatToCode(
+            classifyOfferFormat(normalized),
+          );
+          return {
+            ...normalized,
+            format: resolvedCode,
+          };
+        });
 
-        for (let i = 0; i < rawGroupOffers.length; i += 1) {
-          const { formatType } = rawGroupOffers[i];
-          const book = publisherEnriched[i];
-          const resolvedNumericId = book.link
-            ? (idByLink.get(book.link) ?? idByLink.get(book.link.trim()))
-            : undefined;
-          const resolvedId =
-            resolvedNumericId !== undefined
-              ? String(resolvedNumericId)
-              : (book.id ?? null);
-
-          const normalized = normalizeOfferForResponse({
-            ...book,
-            id: resolvedId,
-            format: book.format || formatType,
-          });
-          enrichedBooks[formatType].push(normalized);
-          allEnrichedOffers.push(normalized);
+        for (const normalized of dedupedOffers) {
+          const resolvedCode = canonicalFormatToCode(
+            classifyOfferFormat(normalized),
+          );
+          enrichedBooks[resolvedCode].push(normalized);
         }
 
         for (const formatType of [1, 2, 3] as const) {
@@ -957,7 +974,7 @@ export class BooksService {
         }
 
         const primaryWithId = selectPrimaryOffer(
-          allEnrichedOffers.filter((b) => Boolean(b.id)),
+          dedupedOffers.filter((b) => Boolean(b.id)),
           displayTitle,
         );
         const groupId: string | null =
@@ -2653,7 +2670,12 @@ export class BooksService {
         const flatBooks: IBookInfo[] = [];
         for (const formatType of [1, 2, 3] as const) {
           const formatBooks = groupData.books[formatType] || [];
-          flatBooks.push(...formatBooks);
+          for (const book of formatBooks) {
+            flatBooks.push({
+              ...book,
+              format: book.format || formatType,
+            });
+          }
         }
 
         if (flatBooks.length === 0) {
@@ -2661,8 +2683,8 @@ export class BooksService {
         }
 
         const publisherEnrichedFlat = enrichPublishers(flatBooks);
-        const flatBooksWithIds: IBookInfo[] = publisherEnrichedFlat.map(
-          (book) => {
+        const flatBooksWithIds: IBookInfo[] = deduplicateOffersByCanonicalUrl(
+          publisherEnrichedFlat.map((book) => {
             const foundId = book.link
               ? (idByLink.get(book.link) ?? idByLink.get(book.link.trim()))
               : undefined;
@@ -2670,7 +2692,7 @@ export class BooksService {
               ...book,
               id: foundId !== undefined ? String(foundId) : (book.id ?? null),
             });
-          },
+          }),
         );
 
         const primaryOffer = selectPrimaryOffer(flatBooksWithIds, displayTitle);
@@ -2717,6 +2739,9 @@ export class BooksService {
           if (!book.link) continue;
           const canonUrl = canonicalizeOfferLink(book.link);
           const offerKey = canonUrl || `${book.store}:${book.link}`;
+          const candidateFormat = canonicalFormatToCode(
+            classifyOfferFormat(book),
+          );
           const candidate: SearchAsUserOffer = {
             store_name: book.store || 'Unknown',
             price: normalizeOfferPrice(book.price),
@@ -2724,12 +2749,18 @@ export class BooksService {
             in_stock: resolveOfferInStock(book),
             url: book.link,
             publisher: normalizePublisherName(book.publisher),
-            format: [1, 2, 3].includes(book.format) ? book.format : 1,
+            format: candidateFormat,
           };
           const existing = dedupedOffers.get(offerKey);
           if (!existing) {
             dedupedOffers.set(offerKey, candidate);
           } else {
+            const resolvedFormatCode = canonicalFormatToCode(
+              resolveFormatConflict(
+                formatCodeToCanonicalFormat(existing.format),
+                formatCodeToCanonicalFormat(candidate.format),
+              ),
+            );
             const candidateBetter =
               (!existing.in_stock && candidate.in_stock) ||
               (existing.in_stock === candidate.in_stock &&
@@ -2738,46 +2769,23 @@ export class BooksService {
             if (candidateBetter) {
               dedupedOffers.set(offerKey, {
                 ...candidate,
+                format: resolvedFormatCode,
                 publisher: candidate.publisher ?? existing.publisher,
               });
-            } else if (!existing.publisher && candidate.publisher) {
+            } else {
               dedupedOffers.set(offerKey, {
                 ...existing,
-                publisher: candidate.publisher,
+                format: resolvedFormatCode,
+                publisher: existing.publisher ?? candidate.publisher,
               });
             }
           }
         }
 
-        const getOfferSortTier = (offer: SearchAsUserOffer): number => {
-          if (offer.in_stock && offer.price !== null) return 0;
-          if (!offer.in_stock && offer.price !== null) return 1;
-          if (offer.in_stock && offer.price === null) return 2;
-          return 3;
-        };
-
-        const offers = Array.from(dedupedOffers.values()).sort((a, b) => {
-          const tierDiff = getOfferSortTier(a) - getOfferSortTier(b);
-          if (tierDiff !== 0) {
-            return tierDiff;
-          }
-          if (a.price !== null && b.price !== null) {
-            return a.price - b.price;
-          }
-          return 0;
-        });
-
-        const inStockPositivePrices = offers
-          .filter((o) => o.in_stock && o.price !== null)
-          .map((o) => o.price as number);
-        const anyPositivePrices =
-          inStockPositivePrices.length > 0
-            ? inStockPositivePrices
-            : offers
-                .filter((o) => o.price !== null)
-                .map((o) => o.price as number);
-        const minPrice =
-          anyPositivePrices.length > 0 ? Math.min(...anyPositivePrices) : null;
+        const offers = Array.from(dedupedOffers.values()).sort(
+          compareOffersPaperFirst,
+        );
+        const minPrice = computePaperFirstMinPrice(offers);
 
         results.push({
           id: bookId,

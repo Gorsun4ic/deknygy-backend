@@ -8,6 +8,11 @@ import {
 } from '../dto/response.dto';
 import { BASE_URL, STORE_NAME } from '../constants/api.params';
 import { formatPrice } from '../../../common/utils/formatPrice';
+import { extractIsbnFromPayload } from '../../../books/utils/isbn.util';
+import {
+  canonicalFormatToCode,
+  classifyOfferFormat,
+} from '../../../books/utils/offer-format.util';
 
 /**
  * Maps a single Nashformat book DTO to the standard IBookInfo interface.
@@ -24,6 +29,13 @@ export function formatNashformatResponse(
     const price = formatPrice(book?.price);
 
     const link = `${BASE_URL}/${book?.link}`;
+    const format = canonicalFormatToCode(
+      classifyOfferFormat({
+        title: book?.title,
+        link,
+        format: (book?.format as FormatType) || 1,
+      }),
+    );
 
     return {
       title: book?.title,
@@ -32,8 +44,8 @@ export function formatNashformatResponse(
       link,
       store: STORE_NAME,
       available: book?.available,
-      format: (book?.format as FormatType) || 1,
-      isbn: undefined,
+      format,
+      isbn: extractIsbnFromPayload(book),
       publisher: undefined,
     };
   } catch (e) {
@@ -48,7 +60,7 @@ export function formatNashformatResponse(
  */
 export function mapNashformatResponseToBookInfo(
   response: NashformatProductDto[],
-): IBookInfo[] | [] {
+): IBookInfo[] {
   if (!response) return [];
 
   return response.map((book) => formatNashformatResponse(book?.data));

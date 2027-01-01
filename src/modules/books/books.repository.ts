@@ -10,6 +10,10 @@ import {
   normalizeOfferPrice,
   normalizePublisherName,
 } from './utils/publisher-enrichment.util';
+import {
+  canonicalFormatToCode,
+  classifyOfferFormat,
+} from './utils/offer-format.util';
 import { AuthorCatalogService } from './catalog/author-catalog.service';
 
 @Injectable()
@@ -160,7 +164,10 @@ export class BooksRepository {
           create: { title: storeTitle },
         });
 
-        const formatName = formatNames[book.format] || 'Physical';
+        const resolvedFormatCode = canonicalFormatToCode(
+          classifyOfferFormat(book),
+        );
+        const formatName = formatNames[resolvedFormatCode] || 'Physical';
 
         const format = await this.prisma.format.upsert({
           where: { title: formatName },
@@ -189,6 +196,9 @@ export class BooksRepository {
             ...(book.author ? { author: book.author, phoneticAuthor } : {}),
             ...(cleanIsbn ? { isbn: cleanIsbn } : {}),
             ...(cleanPublisher ? { publisher: cleanPublisher } : {}),
+            ...(resolvedFormatCode !== 1
+              ? { format: { connect: { id: format.id } } }
+              : {}),
             available: book.available ?? false,
           },
           create: {

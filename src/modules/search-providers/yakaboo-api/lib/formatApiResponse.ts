@@ -3,6 +3,10 @@ import { YakabooBookSourceDto, YakabooHitDto } from '../dto/reponse.dto';
 import { clearIsbn } from '../../../common/utils/clearIsbn';
 import { FormatType } from '../interfaces/format.types';
 import { BASE_URL } from '../constants/api.params';
+import {
+  canonicalFormatToCode,
+  classifyOfferFormat,
+} from '../../../books/utils/offer-format.util';
 
 /**
  * Maps a single Yakaboo book source DTO to the standard IBookInfo interface.
@@ -32,23 +36,30 @@ function formatYakabooResponse(book: YakabooBookSourceDto): IBookInfo {
       ? (book.book_publication_label[0].option_id as unknown as FormatType)
       : undefined;
 
-  let format: 1 | 2 | 3;
+  let adapterFormat: 1 | 2 | 3;
 
   switch (optionId) {
     case FormatType.PHYSICAL:
-      format = 1;
+      adapterFormat = 1;
       break;
     case FormatType.EBOOK:
-      format = 2;
+      adapterFormat = 2;
       break;
     case FormatType.AUDIO:
-      format = 3;
+      adapterFormat = 3;
       break;
     default:
-      format = 1;
+      adapterFormat = 1;
   }
 
   const link = `${BASE_URL}/${book.slug}.html`;
+  const format = canonicalFormatToCode(
+    classifyOfferFormat({
+      title: book.title,
+      link,
+      format: adapterFormat,
+    }),
+  );
 
   return {
     title: book.title,
@@ -57,7 +68,7 @@ function formatYakabooResponse(book: YakabooBookSourceDto): IBookInfo {
     link,
     store: 'Yakaboo',
     available,
-    format: format,
+    format,
     isbn: isbn,
     publisher: publisher,
   };

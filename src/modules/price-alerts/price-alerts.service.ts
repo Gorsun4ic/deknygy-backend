@@ -15,6 +15,13 @@ import {
   AdminCatalogService,
   type CatalogBookOffer,
 } from '../admin/services/admin-catalog.service';
+import { type FormatType } from '../common/interfaces/api/book.info';
+import {
+  canonicalizeOfferUrl,
+  classifyOfferFormat,
+  resolveFormatConflict,
+  type CanonicalOfferFormat,
+} from '../books/utils/offer-format.util';
 import {
   ALERT_COOLDOWN_MS,
   DEFAULT_DELAY_BETWEEN_BOOKS_MS,
@@ -74,17 +81,51 @@ export interface OfferCandidateLike {
   in_stock: boolean;
   store_name: string;
   url: string;
+  title?: string | null;
+  format?: FormatType | string | null;
 }
 
 /**
- * Selects the lowest valid in-stock offer (strictly price > 0 and price < maxValidPrice).
+ * Selects the lowest valid in-stock offer (strictly price > 0 and price < maxValidPrice)
+ * using the paper-first rule:
+ * - Classifies every offer's format deterministically and resolves duplicate canonical URLs
+ *   (e.g. Yakaboo www./ua/ paper vs ebook -> 'ebook' wins).
+ * - Prefers valid in-stock 'paper' offers; only falls back to 'ebook'/'audio' when
+ *   zero valid in-stock 'paper' offers exist.
  * Returns null if no valid in-stock offers exist.
  */
 export function selectLowestValidInStockOffer(
   offers: OfferCandidateLike[],
   maxValidPrice: number = DEFAULT_PRICE_MAX_VALID,
 ): ValidInStockOffer | null {
-  let lowest: ValidInStockOffer | null = null;
+  if (!offers || offers.length === 0) {
+    return null;
+  }
+
+  // First pass: resolve canonical format per canonical URL across all offers so a
+  // misclassified duplicate (e.g., www.yakaboo.ua/ua/... as paper vs yakaboo.ua/... as ebook)
+  // can never bypass the paper-first guard.
+  const resolvedFormatByCanonUrl = new Map<string, CanonicalOfferFormat>();
+  for (const offer of offers) {
+    if (!offer) continue;
+    const storeUrl = typeof offer.url === 'string' ? offer.url.trim() : '';
+    if (!storeUrl) continue;
+    const canonUrl =
+      canonicalizeOfferUrl(storeUrl) || storeUrl.toLowerCase();
+    const classified = classifyOfferFormat({
+      title: offer.title,
+      url: storeUrl,
+      format: offer.format,
+    });
+    const existing = resolvedFormatByCanonUrl.get(canonUrl);
+    resolvedFormatByCanonUrl.set(
+      canonUrl,
+      existing ? resolveFormatConflict(existing, classified) : classified,
+    );
+  }
+
+  let lowestPaper: ValidInStockOffer | null = null;
+  let lowestNonPaper: ValidInStockOffer | null = null;
 
   for (const offer of offers) {
     if (!offer || !offer.in_stock) {
@@ -108,16 +149,32 @@ export function selectLowestValidInStockOffer(
       continue;
     }
 
-    if (!lowest || offer.price < lowest.price) {
-      lowest = {
-        price: offer.price,
-        store_name: storeName,
-        store_url: storeUrl,
-      };
+    const canonUrl =
+      canonicalizeOfferUrl(storeUrl) || storeUrl.toLowerCase();
+    const resolvedFormat =
+      resolvedFormatByCanonUrl.get(canonUrl) ??
+      classifyOfferFormat({
+        title: offer.title,
+        url: storeUrl,
+        format: offer.format,
+      });
+
+    const candidate: ValidInStockOffer = {
+      price: offer.price,
+      store_name: storeName,
+      store_url: storeUrl,
+    };
+
+    if (resolvedFormat === 'paper') {
+      if (!lowestPaper || candidate.price < lowestPaper.price) {
+        lowestPaper = candidate;
+      }
+    } else if (!lowestNonPaper || candidate.price < lowestNonPaper.price) {
+      lowestNonPaper = candidate;
     }
   }
 
-  return lowest;
+  return lowestPaper ?? lowestNonPaper;
 }
 
 export function isMeaningfulPriceDrop(
@@ -511,6 +568,82 @@ export class PriceAlertsService {
     return { status: normalized, errorMessage };
   }
 
+  private async enrichOfferFormatsFromDb(
+    offers: OfferCandidateLike[],
+  ): Promise<OfferCandidateLike[]> {
+    const urlsMissingFormat = Array.from(
+      new Set(
+        offers
+          .filter((o) => !o.format && typeof o.url === 'string' && o.url.trim())
+          .map((o) => o.url.trim()),
+      ),
+    );
+    if (
+      urlsMissingFormat.length === 0 ||
+      typeof this.prisma?.book?.findMany !== 'function'
+    ) {
+      return offers;
+    }
+
+    try {
+      const rows = await this.prisma.book.findMany({
+        where: { link: { in: urlsMissingFormat } },
+        select: {
+          link: true,
+          title: true,
+          format: { select: { title: true } },
+        },
+      });
+      if (!Array.isArray(rows) || rows.length === 0) {
+        return offers;
+      }
+
+      const formatByCanonUrl = new Map<string, CanonicalOfferFormat>();
+      const titleByLink = new Map<string, string>();
+
+      for (const row of rows) {
+        if (!row?.link) continue;
+        if (row.title) {
+          titleByLink.set(row.link.trim(), row.title);
+        }
+        const canonUrl =
+          canonicalizeOfferUrl(row.link) || row.link.trim().toLowerCase();
+        const classified = classifyOfferFormat({
+          title: row.title,
+          url: row.link,
+          format: row.format?.title ?? null,
+        });
+        const existing = formatByCanonUrl.get(canonUrl);
+        formatByCanonUrl.set(
+          canonUrl,
+          existing ? resolveFormatConflict(existing, classified) : classified,
+        );
+      }
+
+      return offers.map((offer) => {
+        if (offer.format) {
+          return offer;
+        }
+        const trimmedUrl =
+          typeof offer.url === 'string' ? offer.url.trim() : '';
+        const canonUrl =
+          canonicalizeOfferUrl(trimmedUrl) || trimmedUrl.toLowerCase();
+        const dbFormat = formatByCanonUrl.get(canonUrl);
+        const dbTitle = titleByLink.get(trimmedUrl);
+        if (!dbFormat && !dbTitle) {
+          return offer;
+        }
+        return {
+          ...offer,
+          title: dbTitle ?? offer.title,
+          format: dbFormat ?? offer.format,
+        };
+      });
+    } catch {
+      return offers;
+    }
+  }
+
   private async resolveCurrentBookAndOffers(bookId: number): Promise<{
     id: number;
     title: string;
@@ -524,16 +657,21 @@ export class PriceAlertsService {
       const detail = await this.adminCatalogService.getBookDetail(
         String(bookId),
       );
-      return {
-        id: bookId,
-        title: detail.title,
-        isbn: detail.isbn,
-        offers: detail.offers.map((o: CatalogBookOffer) => ({
+      const mappedOffers = detail.offers.map(
+        (o: CatalogBookOffer & { format?: FormatType | string | null }) => ({
           price: o.price,
           in_stock: o.in_stock,
           store_name: o.store_name,
           url: o.url,
-        })),
+          title: detail.title,
+          format: o.format ?? null,
+        }),
+      );
+      return {
+        id: bookId,
+        title: detail.title,
+        isbn: detail.isbn,
+        offers: await this.enrichOfferFormatsFromDb(mappedOffers),
       };
     }
 
@@ -541,6 +679,7 @@ export class PriceAlertsService {
       where: { id: bookId },
       include: {
         store: true,
+        format: true,
         prices: {
           orderBy: { recordedAt: 'desc' },
           take: 1,
@@ -564,6 +703,7 @@ export class PriceAlertsService {
             where: siblingWhere,
             include: {
               store: true,
+              format: true,
               prices: {
                 orderBy: { recordedAt: 'desc' },
                 take: 1,
@@ -583,6 +723,10 @@ export class PriceAlertsService {
       in_stock: Boolean(row.available),
       store_name: row.store?.title ?? 'Unknown',
       url: row.link,
+      title: row.title,
+      format:
+        (row as { format?: { title?: string | null } | null }).format?.title ??
+        null,
     }));
 
     return {
@@ -1118,12 +1262,17 @@ export class PriceAlertsService {
       const refreshed = await this.adminCatalogService.refreshBook(
         String(bookId),
       );
-      return refreshed.offers.map((o: CatalogBookOffer) => ({
-        price: o.price,
-        in_stock: o.in_stock,
-        store_name: o.store_name,
-        url: o.url,
-      }));
+      const mappedOffers = refreshed.offers.map(
+        (o: CatalogBookOffer & { format?: FormatType | string | null }) => ({
+          price: o.price,
+          in_stock: o.in_stock,
+          store_name: o.store_name,
+          url: o.url,
+          title: refreshed.title,
+          format: o.format ?? null,
+        }),
+      );
+      return this.enrichOfferFormatsFromDb(mappedOffers);
     }
 
     const fallback = await this.resolveCurrentBookAndOffers(bookId);

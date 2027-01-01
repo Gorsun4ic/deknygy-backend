@@ -17,6 +17,11 @@ import {
   enrichPublishers,
   normalizeOfferForResponse,
 } from '../../utils/publisher-enrichment.util';
+import {
+  canonicalFormatToCode,
+  classifyOfferFormat,
+  deduplicateOffersByCanonicalUrl,
+} from '../../utils/offer-format.util';
 
 export interface ResolveAndGroupOptions {
   authorAliasMap?: Map<string, number>;
@@ -59,10 +64,11 @@ export function resolveAndGroupBooks(
         tempMap[key].similarity = currentBookSimilarity;
       }
     }
-    // Use format, defaulting to 1 (Print) if missing or invalid.
-    let formatType: FormatType = book.format ?? 1;
-    if (![1, 2, 3].includes(formatType)) formatType = 1;
-    addBookToGroup(tempMap[key], book, formatType);
+    // Deterministically classify format (paper/ebook/audio) before bucketing.
+    const formatType = canonicalFormatToCode(classifyOfferFormat(book));
+    const classifiedBook: IBookInfo =
+      book.format === formatType ? book : { ...book, format: formatType };
+    addBookToGroup(tempMap[key], classifiedBook, formatType);
   }
 
   // 2. Merging Passes (Smart non-ISBN & shared-ISBN dedup + legacy typo/overlap/substring guards)
@@ -77,17 +83,37 @@ export function resolveAndGroupBooks(
     { books: Record<Exclude<FormatType, 0>, IBookInfo[]>; similarity: number }
   >[] = [];
   for (const group of Object.values(tempMap)) {
-    // Normalize every offer (publisher, in_stock, price: number | null, format) and sort ascending by valid in-stock price
+    // Deduplicate across all format buckets by canonical URL so duplicate store URLs
+    // (e.g., Yakaboo www./ua/ paper vs ebook) collapse into one offer with non-paper format winning.
+    const allGroupOffers: IBookInfo[] = [
+      ...(group.formats[1] ?? []),
+      ...(group.formats[2] ?? []),
+      ...(group.formats[3] ?? []),
+    ];
+    const dedupedOffers = deduplicateOffersByCanonicalUrl(allGroupOffers);
+    const rebuckets: Record<Exclude<FormatType, 0>, IBookInfo[]> = {
+      1: [],
+      2: [],
+      3: [],
+    };
+
+    for (const offer of dedupedOffers) {
+      const normalized = normalizeOfferForResponse(offer);
+      const resolvedCode = canonicalFormatToCode(
+        classifyOfferFormat(normalized),
+      );
+      rebuckets[resolvedCode].push({
+        ...normalized,
+        format: resolvedCode,
+      });
+    }
+
     for (const formatType of [1, 2, 3] as const) {
-      if (group.formats[formatType]?.length > 0) {
-        group.formats[formatType] = group.formats[formatType].map((offer) =>
-          normalizeOfferForResponse(offer),
-        );
-        if (group.formats[formatType].length > 1) {
-          sortOffersByInStockPrice(group.formats[formatType]);
-        }
+      if (rebuckets[formatType].length > 1) {
+        sortOffersByInStockPrice(rebuckets[formatType]);
       }
     }
+    group.formats = rebuckets;
 
     // Select the best title variant to use as the key for the final output.
     const displayTitle = selectDisplayTitle(group);

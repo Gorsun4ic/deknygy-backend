@@ -3,32 +3,17 @@ import { type TempMap } from '../../interfaces/temp.map.type';
 import { addBookToGroup } from '../../utils/addBookToGroup';
 import { normalizeIsbn } from '../../utils/isbn.util';
 import { cleanEbookIndicator } from 'src/modules/common/utils/cleanEbookTitle';
+import {
+  canonicalFormatToCode,
+  canonicalizeOfferUrl,
+  classifyOfferFormat,
+  resolveFormatConflict,
+} from '../../utils/offer-format.util';
 
 export function canonicalizeOfferLink(
   rawUrl: string | null | undefined,
 ): string {
-  if (!rawUrl) return '';
-  const trimmed = rawUrl.trim();
-  if (!trimmed) return '';
-  try {
-    const parsed = new URL(trimmed);
-    const trackingPrefixes = ['utm_', 'fbclid', 'gclid', 'yclid', 'ref'];
-    for (const key of Array.from(parsed.searchParams.keys())) {
-      const lower = key.toLowerCase();
-      if (trackingPrefixes.some((p) => lower.startsWith(p))) {
-        parsed.searchParams.delete(key);
-      }
-    }
-    const host = parsed.hostname.replace(/^www\./i, '').toLowerCase();
-    const path = parsed.pathname.replace(/\/+$/, '');
-    const query = parsed.searchParams.toString();
-    return `${host}${path}${query ? `?${query}` : ''}`;
-  } catch {
-    return trimmed
-      .toLowerCase()
-      .replace(/^https?:\/\/(www\.)?/i, '')
-      .replace(/\/+$/, '');
-  }
+  return canonicalizeOfferUrl(rawUrl);
 }
 
 function mergeOfferIntoFormatList(
@@ -55,12 +40,19 @@ function mergeOfferIntoFormatList(
   const existing = list[existingIdx];
   const existingIsbn = normalizeIsbn(existing.isbn);
   const incomingIsbn = normalizeIsbn(incoming.isbn);
+  const resolvedFormat = canonicalFormatToCode(
+    resolveFormatConflict(
+      classifyOfferFormat(existing),
+      classifyOfferFormat(incoming),
+    ),
+  );
 
-  // Prefer live (non-cached) offer while preserving non-null ISBN, author, and publisher
+  // Prefer live (non-cached) offer while preserving non-null ISBN, author, publisher, and non-paper format
   const preferIncoming =
     Boolean(existing.isCachedPrice) && !incoming.isCachedPrice;
   const winner = preferIncoming ? { ...incoming } : { ...existing };
 
+  winner.format = resolvedFormat;
   if (!normalizeIsbn(winner.isbn) && (incomingIsbn || existingIsbn)) {
     winner.isbn = incomingIsbn || existingIsbn;
   }
