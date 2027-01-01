@@ -4,6 +4,10 @@ import { Logger } from '@nestjs/common';
 import { type IBookInfo } from '../../common/interfaces/api/book.info';
 import { type StoreCircuitBreakerService } from '../resilience/circuit-breaker.service';
 import { extractHttpStatus } from '../../common/http/resilient-http.config';
+import {
+  canonicalFormatToCode,
+  classifyOfferFormat,
+} from '../utils/offer-format.util';
 
 export interface StoreCallOutcome {
   name: string;
@@ -57,7 +61,11 @@ export const callMultipleAPIsWithMeta = async (
           service.search(query),
           timeoutPromise,
         ]);
-        const books = Array.isArray(result) ? result : [];
+        const rawBooks = Array.isArray(result) ? result : [];
+        const books = rawBooks.map((book) => ({
+          ...book,
+          format: canonicalFormatToCode(classifyOfferFormat(book)),
+        }));
         circuitBreaker?.recordSuccess(name);
         return {
           name,
