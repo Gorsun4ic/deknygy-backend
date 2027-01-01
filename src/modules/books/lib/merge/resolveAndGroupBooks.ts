@@ -9,15 +9,22 @@ import { mergeAuthorTypoGroups } from './authorTypo';
 import { selectDisplayTitle } from '../../utils/selectDisplayTitle';
 import { mergeTitleAuthorOverlapGroups } from './authorNameOverlapTitle';
 import { mergeTitleSubstring } from './titleSubstring';
+import { mergeSmartDuplicateGroups } from './dedup-matcher.util';
+
+export interface ResolveAndGroupOptions {
+  authorAliasMap?: Map<string, number>;
+}
 
 /**
  * Main function to process a list of book records, group them by normalized title
  * and author, and then merge related groups based on similarity rules.
  * @param books An array of raw IBookInfo objects.
+ * @param options Optional grouping/deduplication configuration (e.g. canonical authorAliasMap).
  * @returns An array of final, de-duplicated book groups, keyed by the selected display title.
  */
 export function resolveAndGroupBooks(
   books: IBookInfo[],
+  options?: ResolveAndGroupOptions,
 ): Record<
   string,
   { books: Record<Exclude<FormatType, 0>, IBookInfo[]>; similarity: number }
@@ -49,7 +56,8 @@ export function resolveAndGroupBooks(
     addBookToGroup(tempMap[key], book, formatType);
   }
 
-  // 2. Merging Passes (Addressing typos, missing data, and structural overlaps)
+  // 2. Merging Passes (Smart non-ISBN & shared-ISBN dedup + legacy typo/overlap/substring guards)
+  mergeSmartDuplicateGroups(tempMap, options?.authorAliasMap);
   mergeTitleAuthorOverlapGroups(tempMap);
   mergeAuthorTypoGroups(tempMap);
   mergeTitleSubstring(tempMap);
