@@ -1,12 +1,10 @@
-import {
-  FormatType,
-  IBookInfo,
-} from 'src/modules/common/interfaces/api/book.info';
+import { IBookInfo } from 'src/modules/common/interfaces/api/book.info';
 import { normalizeString } from '../utils/normalizeString';
 import { PREPOSITIONS } from '../constants/prepositions';
 import { TRILOGY_INDICATORS } from '../constants/trilogy';
 import { isEbook } from 'src/modules/common/utils/ebookCheck';
 import { cleanEbookIndicator } from 'src/modules/common/utils/cleanEbookTitle';
+import { stripParentheticalEditionTags } from './merge/dedup-matcher.util';
 
 // ------------------------------------------------------------------
 // Create key for grouping books
@@ -24,12 +22,14 @@ export const createGroupingKey = (book: IBookInfo): string => {
   const rawTitle = book?.title.toLowerCase();
 
   if (isEbook(rawTitle)) {
-    book.format = 2 as FormatType;
+    book.format = 2;
     // Clean the ebook indicator from the actual book title
     book.title = cleanEbookIndicator(book.title);
   }
 
-  const ebookCleanedTitle = cleanEbookIndicator(rawTitle);
+  const ebookCleanedTitle = stripParentheticalEditionTags(
+    cleanEbookIndicator(rawTitle),
+  );
 
   // Split the normalized title back into words (though normalization has removed non-alphanumeric, so this mainly handles remaining spaces).
   const words = ebookCleanedTitle.split(/\s+/).filter(Boolean);

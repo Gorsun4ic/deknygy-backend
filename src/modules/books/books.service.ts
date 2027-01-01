@@ -28,6 +28,8 @@ import { RedisService } from '../redis/redis.service';
 import { BooksRepository } from './books.repository';
 import { SearchLogService } from '../analytics/services/user/search-log.service';
 import { resolveAndGroupBooks } from './lib/merge/resolveAndGroupBooks';
+import { selectPrimaryOffer } from './lib/merge/dedup-matcher.util';
+import { canonicalizeOfferLink } from './lib/merge/mergeGroups';
 import { fuzzyMatching } from './lib/fuzzy-filtering/fuzzyMatching';
 import { getTitleWithoutAuthor } from './lib/getTitleWithoutAuthor';
 import { type ApiCall } from './interfaces/services.type';
@@ -865,12 +867,12 @@ export class BooksService {
     return groupedResults.map((group) => {
       const enrichedGroup: IBookGroupResult = {};
       for (const [displayTitle, groupData] of Object.entries(group)) {
-        let groupId: string | null = groupData.id ?? null;
         const enrichedBooks: Record<1 | 2 | 3, IBookInfo[]> = {
           1: [],
           2: [],
           3: [],
         };
+        const allEnrichedOffers: IBookInfo[] = [];
 
         for (const formatType of [1, 2, 3] as const) {
           const formatBooks = groupData.books[formatType] || [];
@@ -883,16 +885,21 @@ export class BooksService {
                 ? String(resolvedNumericId)
                 : (book.id ?? null);
 
-            if (!groupId && resolvedId) {
-              groupId = resolvedId;
-            }
-
-            return {
+            const enriched = {
               ...book,
               id: resolvedId,
             };
+            allEnrichedOffers.push(enriched);
+            return enriched;
           });
         }
+
+        const primaryWithId = selectPrimaryOffer(
+          allEnrichedOffers.filter((b) => Boolean(b.id)),
+          displayTitle,
+        );
+        const groupId: string | null =
+          groupData.id ?? primaryWithId?.id ?? null;
 
         enrichedGroup[displayTitle] = {
           ...groupData,
@@ -2591,35 +2598,70 @@ export class BooksService {
           continue;
         }
 
-        const dedupedOffers = new Map<string, SearchAsUserOffer>();
-        let author: string | null = null;
-        let isbn: string | null = null;
-        let bookId: string | null = null;
+        const flatBooksWithIds: IBookInfo[] = flatBooks.map((book) => {
+          const foundId = book.link
+            ? (idByLink.get(book.link) ?? idByLink.get(book.link.trim()))
+            : undefined;
+          return {
+            ...book,
+            id: foundId !== undefined ? String(foundId) : (book.id ?? null),
+          };
+        });
 
-        for (const book of flatBooks) {
+        const primaryOffer = selectPrimaryOffer(flatBooksWithIds, displayTitle);
+        const primaryOfferWithId = selectPrimaryOffer(
+          flatBooksWithIds.filter((b) => Boolean(b.id)),
+          displayTitle,
+        );
+        const primaryOfferWithIsbn = selectPrimaryOffer(
+          flatBooksWithIds.filter((b) => Boolean(normalizeIsbn(b.isbn))),
+          displayTitle,
+        );
+
+        let author: string | null =
+          primaryOffer?.author && primaryOffer.author.trim()
+            ? primaryOffer.author.trim()
+            : null;
+        let isbn: string | null =
+          (primaryOffer?.isbn && primaryOffer.isbn.trim()) ||
+          (primaryOfferWithIsbn?.isbn && primaryOfferWithIsbn.isbn.trim()) ||
+          null;
+        let bookId: string | null =
+          primaryOffer?.id || primaryOfferWithId?.id || null;
+
+        const dedupedOffers = new Map<string, SearchAsUserOffer>();
+
+        for (const book of flatBooksWithIds) {
           if (!author && book.author && book.author.trim()) {
             author = book.author.trim();
           }
           if (!isbn && book.isbn && book.isbn.trim()) {
             isbn = book.isbn.trim();
           }
-          if (!bookId && book.link) {
-            const foundId = idByLink.get(book.link);
-            if (foundId !== undefined) {
-              bookId = String(foundId);
-            }
+          if (!bookId && book.id) {
+            bookId = book.id;
           }
 
           if (!book.link) continue;
-          const offerKey = `${book.store}:${book.link}`;
-          if (!dedupedOffers.has(offerKey)) {
-            dedupedOffers.set(offerKey, {
-              store_name: book.store || 'Unknown',
-              price: Number.isFinite(book.price) ? book.price : 0,
-              currency: 'UAH',
-              in_stock: Boolean(book.available),
-              url: book.link,
-            });
+          const canonUrl = canonicalizeOfferLink(book.link);
+          const offerKey = canonUrl || `${book.store}:${book.link}`;
+          const candidate: SearchAsUserOffer = {
+            store_name: book.store || 'Unknown',
+            price: Number.isFinite(book.price) ? book.price : 0,
+            currency: 'UAH',
+            in_stock: Boolean(book.available),
+            url: book.link,
+          };
+          const existing = dedupedOffers.get(offerKey);
+          if (!existing) {
+            dedupedOffers.set(offerKey, candidate);
+          } else if (
+            (!existing.in_stock && candidate.in_stock) ||
+            (existing.in_stock === candidate.in_stock &&
+              candidate.price > 0 &&
+              (existing.price <= 0 || candidate.price < existing.price))
+          ) {
+            dedupedOffers.set(offerKey, candidate);
           }
         }
 

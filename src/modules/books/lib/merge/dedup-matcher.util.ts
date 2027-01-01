@@ -28,17 +28,45 @@ const IGNORED_AUTHORS = new Set([
 
 // Matches explicit book/volume numbering: "Книга 1", "Кн. 2", "Том 3", "Частина 1", "Book 2", "Vol. 1", "#2"
 const EXPLICIT_BOOK_NUMBER_REGEX =
-  /(?:^|[\s.,:;(\[-])(?:книга|кн\.?|том|т\.?|частина|ч\.?|book|vol(?:ume)?\.?|part)\s*(?:№|#)?\s*(\d{1,3})(?=$|[\s.,:;)\]-])/giu;
+  /(?:^|[\s.,:;([-])(?:книга|кн\.?|том|т\.?|частина|ч\.?|book|vol(?:ume)?\.?|part)\s*(?:№|#)?\s*(\d{1,3})(?=$|[\s.,:;)\]-])/giu;
 const HASH_BOOK_NUMBER_REGEX =
-  /(?:^|[\s.,:;(\[-])#\s*(\d{1,3})(?=$|[\s.,:;)\]-])/gu;
+  /(?:^|[\s.,:;([-])#\s*(\d{1,3})(?=$|[\s.,:;)\]-])/gu;
 
 const LEADING_ENGLISH_ARTICLE_REGEX = /^(?:the|a|an)\s+/i;
+
+// Common parenthetical edition/cover markers stripped ONLY in dedup key computation
+// (never mutating the stored display title).
+const PARENTHETICAL_EDITION_TAG_REGEX =
+  /\(\s*(?:нов[ае]\s+обкл(?:\.|адинка)?|тверда\s+обкл(?:\.|адинка)?|м['’ʼ`]?\s*яка\s+обкл(?:\.|адинка)?|нове\s+видання|перевидання|подарункове\s+видання|лімітоване\s+видання|кінообкладинка|суперобкладинка)\s*\)/giu;
+
+export function hasParentheticalEditionTag(
+  title: string | null | undefined,
+): boolean {
+  if (!title) return false;
+  const normalized = normalizeUkrainianApostrophes(title);
+  PARENTHETICAL_EDITION_TAG_REGEX.lastIndex = 0;
+  return PARENTHETICAL_EDITION_TAG_REGEX.test(normalized);
+}
+
+export function stripParentheticalEditionTags(
+  title: string | null | undefined,
+): string {
+  if (!title) return '';
+  const normalized = normalizeUkrainianApostrophes(title);
+  PARENTHETICAL_EDITION_TAG_REGEX.lastIndex = 0;
+  return normalized
+    .replace(PARENTHETICAL_EDITION_TAG_REGEX, ' ')
+    .replace(/\s+/g, ' ')
+    .trim();
+}
 
 export interface ParsedDedupTitle {
   rawTitle: string;
   bookNumber: number | null;
   dedupCoreTitle: string;
   fullNormalizedTitle: string;
+  subtitleBaseTitle: string | null;
+  hasEditionTag: boolean;
 }
 
 /**
@@ -79,16 +107,53 @@ export function extractExplicitBookNumber(
 }
 
 /**
- * Parses a raw book title into its optional explicit book number and normalized dedup core title
- * (with leading English articles "the ", "a ", "an " stripped for deduplication only).
+ * Extracts the base title before the first "?" or ":" when there is a non-empty subtitle
+ * after the delimiter and the base title has at least 2 words or >= 8 characters.
+ * Intentionally does NOT split on "." so period-separated compilations stay protected.
+ */
+export function extractSubtitleBaseTitle(
+  cleanedWithoutTagsAndBookNum: string,
+): string | null {
+  if (!cleanedWithoutTagsAndBookNum) return null;
+  const sepMatch = /[?:]/.exec(cleanedWithoutTagsAndBookNum);
+  if (!sepMatch) return null;
+
+  const beforeSep = cleanedWithoutTagsAndBookNum
+    .slice(0, sepMatch.index)
+    .trim();
+  const afterSep = cleanedWithoutTagsAndBookNum
+    .slice(sepMatch.index + 1)
+    .trim();
+
+  const normalizedBefore = normalizeString(beforeSep);
+  const normalizedAfter = normalizeString(afterSep);
+  if (!normalizedBefore || !normalizedAfter) {
+    return null;
+  }
+
+  const wordCount = normalizedBefore.split(/\s+/).filter(Boolean).length;
+  if (wordCount < 2 && normalizedBefore.length < 8) {
+    return null;
+  }
+
+  return normalizedBefore;
+}
+
+/**
+ * Parses a raw book title into its optional explicit book number, normalized dedup core title
+ * (with parenthetical edition tags and leading English articles "the ", "a ", "an " stripped
+ * for deduplication only), and optional subtitle base title before "?" or ":".
  */
 export function parseBookTitleForDedup(rawTitle: string): ParsedDedupTitle {
   const cleanedEbook = cleanEbookIndicator(rawTitle || '')
     .replace(/\s+/g, ' ')
     .trim();
+  const hasEditionTag = hasParentheticalEditionTag(cleanedEbook);
   const bookNumber = extractExplicitBookNumber(cleanedEbook);
 
-  let withoutBookNum = cleanedEbook
+  const withoutEditionTags = stripParentheticalEditionTags(cleanedEbook);
+
+  let withoutBookNum = withoutEditionTags
     .replace(EXPLICIT_BOOK_NUMBER_REGEX, ' ')
     .replace(HASH_BOOK_NUMBER_REGEX, ' ')
     .replace(/\s+/g, ' ')
@@ -101,14 +166,17 @@ export function parseBookTitleForDedup(rawTitle: string): ParsedDedupTitle {
 
   const dedupCoreTitle = normalizeString(withoutBookNum);
   const fullNormalizedTitle = normalizeString(
-    cleanedEbook.replace(LEADING_ENGLISH_ARTICLE_REGEX, '').trim(),
+    withoutEditionTags.replace(LEADING_ENGLISH_ARTICLE_REGEX, '').trim(),
   );
+  const subtitleBaseTitle = extractSubtitleBaseTitle(withoutBookNum);
 
   return {
     rawTitle: cleanedEbook,
     bookNumber,
     dedupCoreTitle,
     fullNormalizedTitle,
+    subtitleBaseTitle,
+    hasEditionTag,
   };
 }
 
@@ -359,6 +427,10 @@ function collectGroupMetadata(group: IBookGroup, fallbackKey: string) {
       (a, b) => a.dedupCoreTitle.length - b.dedupCoreTitle.length,
     )[0] ?? parseBookTitleForDedup('');
 
+  const hasCleanTitle = parsedTitles.some(
+    (p) => p.rawTitle.length > 0 && !p.hasEditionTag,
+  );
+
   return {
     offers,
     isbns,
@@ -366,18 +438,19 @@ function collectGroupMetadata(group: IBookGroup, fallbackKey: string) {
     parsedTitles,
     explicitNumbers,
     representative,
+    hasCleanTitle,
   };
 }
 
 /**
  * Evaluates whether two book groups represent the same book using strict, deterministic rules:
  * 1. Shared valid ISBN -> merge.
- * 2. Hard guard: conflicting explicit book numbers (e.g. Книга 1 vs Книга 2) -> NEVER merge.
+ * 2. Hard guard: conflicting explicit book numbers (e.g. Книга 1 vs Книга 2) or unnumbered vs sequel (>= 2) -> NEVER merge.
  * 3. Author equivalence via exact, alias, cross-script phonetic, or shared co-author.
- * 4. Title rules:
- *    - Identical dedup core title (leading "the/a/an" stripped) with same book number OR safe Book-1 merge ("Анафема. Книга 1" <-> "Анафема").
- *    - Same explicit book number + shorter core title is a whole phrase inside the longer series-wrapped title.
- *    - Compilations without matching book numbers and substantial extra text are NOT merged.
+ * 4. Title rules (response-level work grouping, allowing reprint merging across different ISBNs):
+ *    - Rule A: Identical dedup core title (edition tags + leading "the/a/an" stripped) with same book number OR safe Book-1 merge ("Анафема. Книга 1" <-> "Анафема").
+ *    - Rule B: Same explicit book number + shorter core title is a whole phrase inside the longer series-wrapped title.
+ *    - Rule C: Main-title + subtitle matching on "?" or ":" when base title has >= 2 words or >= 8 chars and authors match (NEVER splits on "." so period-separated compilations stay protected).
  */
 export function shouldMergeBookGroups(
   groupA: IBookGroup,
@@ -429,18 +502,21 @@ export function shouldMergeBookGroups(
       if (numA !== null && numB !== null && numA !== numB) {
         continue;
       }
+      if (
+        (numA === null && numB !== null && numB >= 2) ||
+        (numB === null && numA !== null && numA >= 2)
+      ) {
+        continue;
+      }
 
-      // Rule A: Exact normalized dedup core title (handles leading "The/A/An" + bilingual/co-author)
+      // Rule A: Exact normalized dedup core title (handles edition tags + leading "The/A/An" + bilingual/co-author)
       if (tA.dedupCoreTitle === tB.dedupCoreTitle) {
         // Same book number (including both null)
         if (numA === numB) {
           return true;
         }
         // Safe Merge A: "Анафема. Книга 1" <-> "Анафема" (only when explicit number is 1 and authors match or one is missing)
-        if (
-          (numA === 1 && numB === null) ||
-          (numB === 1 && numA === null)
-        ) {
+        if ((numA === 1 && numB === null) || (numB === 1 && numA === null)) {
           return authorsMatch || !hasAuthorsA || !hasAuthorsB;
         }
       }
@@ -461,6 +537,26 @@ export function shouldMergeBookGroups(
           return true;
         }
       }
+
+      // Rule C: Main-title + subtitle matching on "?" or ":" (never ".") across reprints
+      // One card's normalized title (after stripping edition tags) equals the other card's
+      // base title before the first "?" or ":" (which already satisfies >= 2 words or >= 8 chars).
+      if (authorsMatch) {
+        const matchesSubtitleBase =
+          (tA.subtitleBaseTitle !== null &&
+            tA.subtitleBaseTitle === tB.dedupCoreTitle) ||
+          (tB.subtitleBaseTitle !== null &&
+            tB.subtitleBaseTitle === tA.dedupCoreTitle);
+
+        if (
+          matchesSubtitleBase &&
+          (numA === numB ||
+            (numA === 1 && numB === null) ||
+            (numB === 1 && numA === null))
+        ) {
+          return true;
+        }
+      }
     }
   }
 
@@ -469,7 +565,7 @@ export function shouldMergeBookGroups(
 
 /**
  * Chooses which group key should be the merge destination (preferring ISBN-backed,
- * author-anchored, cleaner canonical groups with more offers).
+ * author-anchored, higher offer count, cleaner canonical title without edition tags).
  */
 function pickMergeWinner(
   keyA: string,
@@ -498,7 +594,107 @@ function pickMergeWinner(
     return countA > countB ? [keyB, keyA] : [keyA, keyB];
   }
 
+  const cleanA = metaA.hasCleanTitle ? 1 : 0;
+  const cleanB = metaB.hasCleanTitle ? 1 : 0;
+  if (cleanA !== cleanB) {
+    return cleanA > cleanB ? [keyB, keyA] : [keyA, keyB];
+  }
+
   return keyA.length >= keyB.length ? [keyB, keyA] : [keyA, keyB];
+}
+
+/**
+ * Sorts offers in-place ascending by valid in-stock price:
+ * 1. Explicit in-stock (available === true) before omitted (undefined) before out-of-stock (false)
+ * 2. Valid positive finite prices (> 0) before zero/missing prices
+ * 3. Ascending numeric price
+ */
+export function sortOffersByInStockPrice(offers: IBookInfo[]): IBookInfo[] {
+  const inStockRank = (offer: IBookInfo): number => {
+    if (offer.available === true) return 2;
+    if (offer.available === undefined) return 1;
+    return 0;
+  };
+
+  return offers.sort((a, b) => {
+    const stockDiff = inStockRank(b) - inStockRank(a);
+    if (stockDiff !== 0) {
+      return stockDiff;
+    }
+
+    const aPrice = Number.isFinite(a.price) ? a.price : 0;
+    const bPrice = Number.isFinite(b.price) ? b.price : 0;
+    const aPos = aPrice > 0;
+    const bPos = bPrice > 0;
+    if (aPos !== bPos) {
+      return aPos ? -1 : 1;
+    }
+    return aPrice - bPrice;
+  });
+}
+
+/**
+ * Selects the canonical primary offer inside a merged work group so card-level metadata
+ * (id, isbn, author) comes from the dominant/cleanest edition rather than whichever
+ * secondary reprint happened to have the lowest price.
+ */
+export function selectPrimaryOffer(
+  offers: IBookInfo[],
+  displayTitle: string,
+): IBookInfo | null {
+  if (!offers || offers.length === 0) return null;
+
+  const targetDisplayTitle = cleanEbookIndicator(displayTitle || '').trim();
+  const isbnCounts = new Map<string, number>();
+  const titleCounts = new Map<string, number>();
+
+  for (const offer of offers) {
+    const cleanIsbn = normalizeIsbn(offer.isbn);
+    if (cleanIsbn) {
+      isbnCounts.set(cleanIsbn, (isbnCounts.get(cleanIsbn) ?? 0) + 1);
+    }
+    const cleanTitle = cleanEbookIndicator(offer.title || '').trim();
+    if (cleanTitle) {
+      titleCounts.set(cleanTitle, (titleCounts.get(cleanTitle) ?? 0) + 1);
+    }
+  }
+
+  let bestOffer: IBookInfo = offers[0];
+  let bestScore: number[] | null = null;
+
+  for (const offer of offers) {
+    const cleanTitle = cleanEbookIndicator(offer.title || '').trim();
+    const cleanIsbn = normalizeIsbn(offer.isbn);
+
+    const score = [
+      targetDisplayTitle && cleanTitle === targetDisplayTitle ? 1 : 0,
+      hasParentheticalEditionTag(cleanTitle) ? 0 : 1,
+      cleanIsbn ? (isbnCounts.get(cleanIsbn) ?? 0) : 0,
+      cleanTitle ? (titleCounts.get(cleanTitle) ?? 0) : 0,
+      cleanIsbn ? 1 : 0,
+      offer.id ? 1 : 0,
+      offer.author && offer.author.trim() ? 1 : 0,
+      cleanTitle.length,
+    ];
+
+    if (!bestScore) {
+      bestScore = score;
+      bestOffer = offer;
+      continue;
+    }
+
+    for (let i = 0; i < score.length; i += 1) {
+      if (score[i] !== bestScore[i]) {
+        if (score[i] > bestScore[i]) {
+          bestScore = score;
+          bestOffer = offer;
+        }
+        break;
+      }
+    }
+  }
+
+  return bestOffer;
 }
 
 /**
@@ -524,9 +720,7 @@ export function mergeSmartDuplicateGroups(
         const groupB = tempMap[keyB];
         if (!groupB) continue;
 
-        if (
-          shouldMergeBookGroups(groupA, keyA, groupB, keyB, authorAliasMap)
-        ) {
+        if (shouldMergeBookGroups(groupA, keyA, groupB, keyB, authorAliasMap)) {
           const [srcKey, dstKey] = pickMergeWinner(keyA, groupA, keyB, groupB);
           mergeGroups([[srcKey, dstKey]], tempMap);
           mergedAny = true;

@@ -4,7 +4,9 @@ import { addBookToGroup } from '../../utils/addBookToGroup';
 import { normalizeIsbn } from '../../utils/isbn.util';
 import { cleanEbookIndicator } from 'src/modules/common/utils/cleanEbookTitle';
 
-function canonicalizeOfferLink(rawUrl: string | null | undefined): string {
+export function canonicalizeOfferLink(
+  rawUrl: string | null | undefined,
+): string {
   if (!rawUrl) return '';
   const trimmed = rawUrl.trim();
   if (!trimmed) return '';
@@ -29,7 +31,10 @@ function canonicalizeOfferLink(rawUrl: string | null | undefined): string {
   }
 }
 
-function mergeOfferIntoFormatList(list: IBookInfo[], incoming: IBookInfo): boolean {
+function mergeOfferIntoFormatList(
+  list: IBookInfo[],
+  incoming: IBookInfo,
+): boolean {
   const incomingCanon = canonicalizeOfferLink(incoming.link);
   const existingIdx = list.findIndex((existing) => {
     const existingCanon = canonicalizeOfferLink(existing.link);

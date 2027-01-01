@@ -9,7 +9,10 @@ import { mergeAuthorTypoGroups } from './authorTypo';
 import { selectDisplayTitle } from '../../utils/selectDisplayTitle';
 import { mergeTitleAuthorOverlapGroups } from './authorNameOverlapTitle';
 import { mergeTitleSubstring } from './titleSubstring';
-import { mergeSmartDuplicateGroups } from './dedup-matcher.util';
+import {
+  mergeSmartDuplicateGroups,
+  sortOffersByInStockPrice,
+} from './dedup-matcher.util';
 
 export interface ResolveAndGroupOptions {
   authorAliasMap?: Map<string, number>;
@@ -68,6 +71,13 @@ export function resolveAndGroupBooks(
     { books: Record<Exclude<FormatType, 0>, IBookInfo[]>; similarity: number }
   >[] = [];
   for (const group of Object.values(tempMap)) {
+    // Sort offers within each format bucket ascending by valid in-stock price
+    for (const formatType of [1, 2, 3] as const) {
+      if (group.formats[formatType]?.length > 1) {
+        sortOffersByInStockPrice(group.formats[formatType]);
+      }
+    }
+
     // Select the best title variant to use as the key for the final output.
     const displayTitle = selectDisplayTitle(group);
 
