@@ -15,6 +15,7 @@ import {
 
 const READEAT_EBOOK_TYPE_ID = 4;
 const READEAT_PAPER_TYPE_ID = 6;
+const READEAT_AUDIO_TYPE_ID = 14;
 
 function toNumericTypeId(value: unknown): number | null {
   if (typeof value === 'number' && Number.isFinite(value)) {
@@ -38,6 +39,8 @@ function mapFormatString(value: unknown): CanonicalOfferFormat | null {
     return null;
   }
   if (
+    normalized === 'abook' ||
+    normalized === 'a-book' ||
     normalized === 'audio' ||
     normalized === 'audiobook' ||
     normalized === 'аудіо' ||
@@ -77,6 +80,7 @@ function buildDynamicTypeMap(
   const typeMap = new Map<number, CanonicalOfferFormat>([
     [READEAT_EBOOK_TYPE_ID, 'ebook'],
     [READEAT_PAPER_TYPE_ID, 'paper'],
+    [READEAT_AUDIO_TYPE_ID, 'audio'],
   ]);
 
   for (const product of products) {
@@ -112,7 +116,9 @@ export function resolveReadEatFormat(
 
   let adapterFormat: CanonicalOfferFormat | null = null;
 
-  if (typeId === READEAT_EBOOK_TYPE_ID) {
+  if (typeId === READEAT_AUDIO_TYPE_ID) {
+    adapterFormat = 'audio';
+  } else if (typeId === READEAT_EBOOK_TYPE_ID) {
     adapterFormat = 'ebook';
   } else if (typeId === READEAT_PAPER_TYPE_ID) {
     adapterFormat = 'paper';
@@ -297,7 +303,7 @@ export function formatReadEatResponse(response: ReadEatBookDto[]): IBookInfo[] {
         format,
         author,
       },
-      book.id,
+      book.id ?? book.product_id,
     );
 
     parentMetadata.push({ product: book, title, author, publisher, isbn });
@@ -345,7 +351,7 @@ export function formatReadEatResponse(response: ReadEatBookDto[]): IBookInfo[] {
           format: altFormat,
           author,
         },
-        alt.id,
+        alt.product_id ?? alt.id,
       );
     }
   }

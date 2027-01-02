@@ -8,8 +8,14 @@ export interface ReadEatStockDto {
   count?: number | null;
 }
 
+export interface ReadEatStickerDto {
+  slug?: string | null;
+  name?: string | null;
+}
+
 export interface ReadEatOtherFormatDto {
   id?: number | string;
+  product_id?: number | string;
   type?: number | string | null;
   type_id?: number | string | null;
   format?: string | number | null;
@@ -39,6 +45,9 @@ export class ReadEatBookDto {
   @IsOptional()
   id?: number | string;
 
+  @IsOptional()
+  product_id?: number | string;
+
   @Expose({ name: 'name' })
   @IsString()
   @IsNotEmpty()
@@ -47,6 +56,9 @@ export class ReadEatBookDto {
   @IsOptional()
   @IsString()
   name?: string;
+
+  @IsOptional()
+  stickers?: ReadEatStickerDto[] | null;
 
   @IsOptional()
   @IsString()

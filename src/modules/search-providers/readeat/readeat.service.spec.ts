@@ -311,6 +311,190 @@ describe('ReadEatService adapter (format classification, publisher extraction & 
     });
   });
 
+  it('classifies "Позивний «Хаос»" type=6 (+ єКнига sticker) as paper (590), type=4/ebook as ebook (432), type=14/abook as audio (564), without duplicates, and ranks paper -> ebook -> audio', async () => {
+    const mockApiPayload = {
+      products: [
+        {
+          id: 632791,
+          name: 'Позивний «Хаос». Уроки лідерства від ексголови Пентагону',
+          link: '/product/632791-pozivnii-xaos-uroki-liderstva-vid-eksgolovi-pentagonu',
+          slug: '632791-pozivnii-xaos-uroki-liderstva-vid-eksgolovi-pentagonu',
+          author: 'Джим Меттіс, Бінґ Вест',
+          publisher: 'Наш Формат',
+          price: 564,
+          type: 14,
+          stock: null,
+          apple_id: null,
+          google_id: null,
+          other_formats: [
+            {
+              product_id: 500111,
+              format: 'paper',
+              type_id: 6,
+              slug: '500111-pozivnii-xaos-uroki-liderstva-vid-eksgolovi-pentagonu',
+              price: 590,
+            },
+            {
+              product_id: 632790,
+              format: 'ebook',
+              type_id: 4,
+              slug: '632790-pozivnii-xaos-uroki-liderstva-vid-eksgolovi-pentagonu',
+              price: 432,
+            },
+          ],
+        },
+        {
+          id: 500111,
+          name: 'Позивний «Хаос». Уроки лідерства від ексголови Пентагону',
+          link: '/product/500111-pozivnii-xaos-uroki-liderstva-vid-eksgolovi-pentagonu',
+          slug: '500111-pozivnii-xaos-uroki-liderstva-vid-eksgolovi-pentagonu',
+          author: 'Джим Меттіс, Бінґ Вест',
+          publisher: 'Наш Формат',
+          price: 590,
+          type: 6,
+          stock: { type: 'sklad' },
+          apple_id: null,
+          google_id: null,
+          // State subsidy sticker "єКнига" has slug "ebook" — must NOT trigger ebook classification!
+          stickers: [{ slug: 'ebook', name: 'єКнига' }],
+          other_formats: [
+            {
+              product_id: 632790,
+              format: 'ebook',
+              type_id: 4,
+              slug: '632790-pozivnii-xaos-uroki-liderstva-vid-eksgolovi-pentagonu',
+              price: 432,
+            },
+            {
+              product_id: 632791,
+              format: 'abook',
+              type_id: 14,
+              slug: '632791-pozivnii-xaos-uroki-liderstva-vid-eksgolovi-pentagonu',
+              price: 564,
+            },
+          ],
+        },
+      ],
+    };
+
+    const httpService = {
+      get: jest.fn().mockReturnValue(of({ data: mockApiPayload })),
+    } as unknown as HttpService;
+
+    const readEatService = new ReadEatService(httpService);
+    const parsedOffers = await readEatService.search('Позивний «Хаос»');
+
+    // Exactly 3 distinct offers: paper (500111), audio (632791), and ebook (632790 from other_formats) — zero duplicates!
+    expect(parsedOffers).toHaveLength(3);
+
+    const paperOffer = parsedOffers.find((o) => o.price === 590);
+    const ebookOffer = parsedOffers.find((o) => o.price === 432);
+    const audioOffer = parsedOffers.find((o) => o.price === 564);
+
+    expect(paperOffer).toMatchObject({
+      price: 590,
+      format: 1,
+      publisher: 'Наш Формат',
+      link: 'https://readeat.com/product/500111-pozivnii-xaos-uroki-liderstva-vid-eksgolovi-pentagonu',
+    });
+    expect(classifyOfferFormat(paperOffer)).toBe('paper');
+
+    expect(ebookOffer).toMatchObject({
+      price: 432,
+      format: 2,
+      publisher: 'Наш Формат',
+      link: 'https://readeat.com/product/632790-pozivnii-xaos-uroki-liderstva-vid-eksgolovi-pentagonu',
+    });
+    expect(classifyOfferFormat(ebookOffer)).toBe('ebook');
+
+    expect(audioOffer).toMatchObject({
+      price: 564,
+      format: 3,
+      publisher: 'Наш Формат',
+      link: 'https://readeat.com/product/632791-pozivnii-xaos-uroki-liderstva-vid-eksgolovi-pentagonu',
+    });
+    // Shared classifyOfferFormat() preserves adapter 'audio' on plain slug with no audio keyword
+    expect(classifyOfferFormat(audioOffer)).toBe('audio');
+
+    // Verify end-to-end assembled search result ranking: paper (590) #1 -> ebook (432) #2 -> audio (564) #3
+    const emptySearch = () => jest.fn().mockResolvedValue([]);
+    const prismaMock = {
+      book: { findMany: jest.fn().mockResolvedValue([]) },
+      authorAlias: { findMany: jest.fn().mockResolvedValue([]) },
+      $queryRaw: jest.fn().mockResolvedValue([]),
+    };
+    const redisMock = {
+      checkRateLimit: jest.fn().mockResolvedValue(true),
+      getRemainingRequests: jest.fn().mockResolvedValue(20),
+      get: jest.fn().mockResolvedValue(null),
+      set: jest.fn().mockResolvedValue('OK'),
+      getJson: jest.fn().mockResolvedValue(null),
+      setJson: jest.fn().mockResolvedValue(undefined),
+    };
+    const booksRepository = {
+      getOrCreateQueryId: jest.fn().mockResolvedValue(1),
+      saveBooks: jest.fn().mockResolvedValue([]),
+      findBookIdsByLinks: jest.fn().mockResolvedValue(new Map()),
+      findPublishersByIsbns: jest.fn().mockResolvedValue(new Map()),
+    };
+    const booksService = new BooksService(
+      {
+        search: emptySearch(),
+        searchByIsbn: emptySearch(),
+        searchByAuthor: emptySearch(),
+      } as never,
+      { search: emptySearch() } as never,
+      { search: emptySearch() } as never,
+      { search: emptySearch() } as never,
+      { search: emptySearch() } as never,
+      { search: emptySearch() } as never,
+      { search: emptySearch() } as never,
+      { search: emptySearch() } as never,
+      readEatService,
+      { search: emptySearch() } as never,
+      { search: emptySearch() } as never,
+      { search: emptySearch() } as never,
+      { search: emptySearch() } as never,
+      createMockLogger(),
+      redisMock as never,
+      booksRepository as never,
+      {
+        logSearch: jest.fn().mockResolvedValue(undefined),
+        logUnsuccessfulSearch: jest.fn().mockResolvedValue(undefined),
+      } as never,
+      { logCache: jest.fn() } as never,
+      new StoreCircuitBreakerService(),
+      new CatalogCacheService(prismaMock as never, redisMock as never),
+      new AuthorCatalogService(prismaMock as never),
+    );
+
+    const searchResult = await booksService.searchAsUser('Позивний «Хаос»');
+    expect(searchResult.results).toHaveLength(1);
+
+    const card = searchResult.results[0];
+    expect(card.min_price).toBe(590);
+    expect(card.publisher).toBe('Наш Формат');
+    expect(card.offers).toHaveLength(3);
+    expect(card.offers[0]).toMatchObject({
+      store_name: 'ReadEat',
+      price: 590,
+      format: 1,
+      publisher: 'Наш Формат',
+    });
+    expect(card.offers[1]).toMatchObject({
+      store_name: 'ReadEat',
+      price: 432,
+      format: 2,
+      publisher: 'Наш Формат',
+    });
+    expect(card.offers[2]).toMatchObject({
+      store_name: 'ReadEat',
+      price: 564,
+      format: 3,
+      publisher: 'Наш Формат',
+    });
+  });
+
   it('returns an empty array safely when ReadEat returns missing products', async () => {
     const httpService = {
       get: jest.fn().mockReturnValue(of({ data: {} })),
