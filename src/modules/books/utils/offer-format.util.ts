@@ -124,8 +124,10 @@ export function classifyOfferFormat(
 
   const title = typeof offer.title === 'string' ? offer.title.trim() : '';
   const urlPath = extractUrlPathAndQuery(offer.url ?? offer.link);
+  const adapterFormat = formatCodeToCanonicalFormat(offer.format);
 
   if (
+    adapterFormat === 'audio' ||
     (urlPath && AUDIO_URL_REGEX.test(urlPath)) ||
     (title && AUDIO_TITLE_REGEX.test(title))
   ) {
@@ -133,13 +135,14 @@ export function classifyOfferFormat(
   }
 
   if (
+    adapterFormat === 'ebook' ||
     (urlPath && EBOOK_URL_REGEX.test(urlPath)) ||
     (title && EBOOK_TITLE_REGEX.test(title))
   ) {
     return 'ebook';
   }
 
-  return formatCodeToCanonicalFormat(offer.format);
+  return 'paper';
 }
 
 /**
@@ -198,7 +201,10 @@ export function canonicalizeOfferUrl(
       .replace(/\/{2,}/g, '/')
       .replace(/\/+$/, '');
     if (fallback.startsWith('yakaboo.ua/')) {
-      fallback = fallback.replace(/^yakaboo\.ua\/(?:ua|ru)(?=\/|$)/i, 'yakaboo.ua');
+      fallback = fallback.replace(
+        /^yakaboo\.ua\/(?:ua|ru)(?=\/|$)/i,
+        'yakaboo.ua',
+      );
     }
     return fallback;
   }

@@ -1019,7 +1019,9 @@ export class BooksService {
         const hydrated =
           idByLink.size > 0
             ? this.applyBookIdsMap(groupedResults, idByLink)
-            : await this.attachBookIds(groupedResults);
+            : await this.attachBookIds(groupedResults, {
+                ensureMissing: false,
+              });
 
         await this.cacheSearchResponseIfValidIds(cacheKey, hydrated);
       })
@@ -1259,18 +1261,118 @@ export class BooksService {
     });
   }
 
+  private collectCanonicalOffersMissingIds(
+    groupedResults: IBookGroupResult[],
+    idByLink: Map<string, number>,
+  ): IBookInfo[] {
+    const missing: IBookInfo[] = [];
+    const seenLinks = new Set<string>();
+
+    for (const group of groupedResults) {
+      for (const [displayTitle, groupData] of Object.entries(group)) {
+        const hasCardId =
+          typeof groupData.id === 'string' && groupData.id.trim().length > 0;
+        const groupOffers: IBookInfo[] = [];
+        for (const formatType of [1, 2, 3] as const) {
+          const formatBooks = groupData.books[formatType] || [];
+          for (const book of formatBooks) {
+            groupOffers.push({
+              ...book,
+              format: book.format || formatType,
+            });
+          }
+        }
+        if (groupOffers.length === 0) {
+          continue;
+        }
+
+        const primaryOffer =
+          selectPrimaryOffer(groupOffers, displayTitle) ??
+          groupOffers.find((b) => Boolean(b.link));
+        const primaryLink = primaryOffer?.link?.trim();
+
+        const primaryHasId =
+          Boolean(primaryOffer?.id) ||
+          Boolean(
+            primaryOffer?.link &&
+            (idByLink.has(primaryOffer.link) ||
+              (primaryLink ? idByLink.has(primaryLink) : false)),
+          );
+        const anyOfferHasId =
+          hasCardId ||
+          primaryHasId ||
+          groupOffers.some(
+            (b) =>
+              Boolean(b.id) ||
+              Boolean(
+                b.link && (idByLink.has(b.link) || idByLink.has(b.link.trim())),
+              ),
+          );
+
+        // If the card lacks any persisted Book.id (or its primary canonical offer lacks one),
+        // persist the canonical primary offer synchronously (~15-30ms batched) so Book.id is non-null on first search.
+        if (
+          (!anyOfferHasId || !primaryHasId) &&
+          primaryOffer &&
+          primaryLink &&
+          !seenLinks.has(primaryLink)
+        ) {
+          seenLinks.add(primaryLink);
+          missing.push(primaryOffer);
+        }
+      }
+    }
+
+    return missing;
+  }
+
   private async attachBookIds(
     groupedResults: IBookGroupResult[],
+    options?: { ensureMissing?: boolean },
   ): Promise<IBookGroupResult[]> {
     if (groupedResults.length === 0) {
       return groupedResults;
     }
 
     const allLinks = this.extractBookLinks(groupedResults);
-    const idByLink =
+    let idByLink = new Map<string, number>();
+    if (
+      allLinks.length > 0 &&
       typeof this.booksRepository.findBookIdsByLinks === 'function'
-        ? await this.booksRepository.findBookIdsByLinks(allLinks)
-        : new Map<string, number>();
+    ) {
+      try {
+        idByLink = await this.booksRepository.findBookIdsByLinks(allLinks);
+      } catch (error) {
+        this.logger.warn(
+          `Failed to look up book IDs by link: ${error instanceof Error ? error.message : String(error)}`,
+        );
+      }
+    }
+
+    const shouldEnsureMissing = options?.ensureMissing !== false;
+    if (
+      shouldEnsureMissing &&
+      typeof this.booksRepository.ensureBookIds === 'function'
+    ) {
+      const missingCanonicalOffers = this.collectCanonicalOffersMissingIds(
+        groupedResults,
+        idByLink,
+      );
+      if (missingCanonicalOffers.length > 0) {
+        try {
+          const ensuredIds = await this.booksRepository.ensureBookIds(
+            missingCanonicalOffers,
+          );
+          for (const [link, id] of ensuredIds.entries()) {
+            idByLink.set(link, id);
+          }
+        } catch (error) {
+          this.logger.warn(
+            `Failed to persist canonical book IDs on critical path: ${error instanceof Error ? error.message : String(error)}`,
+          );
+        }
+      }
+    }
 
     return this.applyBookIdsMap(groupedResults, idByLink);
   }
@@ -1307,9 +1409,17 @@ export class BooksService {
       return outcome.results;
     }
 
-    const enriched = await this.attachBookIds(outcome.results);
-    if (outcome.cacheKey && this.hasValidBookIds(enriched)) {
-      void this.cacheSearchResponseIfValidIds(outcome.cacheKey, enriched);
+    const enriched = await this.attachBookIds(outcome.results, {
+      ensureMissing: !outcome.fromResponseCache,
+    });
+    if (outcome.cacheKey && enriched.length > 0) {
+      if (this.hasValidBookIds(enriched)) {
+        void this.cacheSearchResponseIfValidIds(outcome.cacheKey, enriched);
+      } else {
+        this.logger.warn(
+          `Skipping Redis cache write for "${outcome.cacheKey}" — one or more book cards are missing canonical Book.id`,
+        );
+      }
     }
     return enriched;
   }
@@ -3050,25 +3160,27 @@ export class BooksService {
     });
 
     const skipIdDbLookup = Boolean(fromResponseCache && hasBookIds);
-    const allLinks = skipIdDbLookup
-      ? []
-      : this.extractBookLinks(groupedResults);
-    const idByLink =
-      !skipIdDbLookup &&
-      allLinks.length > 0 &&
-      typeof this.booksRepository.findBookIdsByLinks === 'function'
-        ? await this.booksRepository.findBookIdsByLinks(allLinks)
-        : new Map<string, number>();
+    const resolvedGroupedResults = skipIdDbLookup
+      ? groupedResults
+      : await this.attachBookIds(groupedResults, {
+          ensureMissing: !fromResponseCache,
+        });
 
-    if (!skipIdDbLookup && cacheKey && idByLink.size > 0) {
-      const hydrated = this.applyBookIdsMap(groupedResults, idByLink);
-      if (this.hasValidBookIds(hydrated)) {
-        void this.cacheSearchResponseIfValidIds(cacheKey, hydrated);
+    if (!skipIdDbLookup && cacheKey && resolvedGroupedResults.length > 0) {
+      if (this.hasValidBookIds(resolvedGroupedResults)) {
+        void this.cacheSearchResponseIfValidIds(
+          cacheKey,
+          resolvedGroupedResults,
+        );
+      } else {
+        this.logger.warn(
+          `Skipping Redis cache write for "${cacheKey}" — one or more book cards are missing canonical Book.id`,
+        );
       }
     }
 
     const results: SearchAsUserResultItem[] = [];
-    for (const group of groupedResults) {
+    for (const group of resolvedGroupedResults) {
       for (const [displayTitle, groupData] of Object.entries(group)) {
         const flatBooks: IBookInfo[] = [];
         for (const formatType of [1, 2, 3] as const) {
@@ -3087,15 +3199,12 @@ export class BooksService {
 
         const publisherEnrichedFlat = enrichPublishers(flatBooks);
         const flatBooksWithIds: IBookInfo[] = deduplicateOffersByCanonicalUrl(
-          publisherEnrichedFlat.map((book) => {
-            const foundId = book.link
-              ? (idByLink.get(book.link) ?? idByLink.get(book.link.trim()))
-              : undefined;
-            return normalizeOfferForResponse({
+          publisherEnrichedFlat.map((book) =>
+            normalizeOfferForResponse({
               ...book,
-              id: foundId !== undefined ? String(foundId) : (book.id ?? null),
-            });
-          }),
+              id: book.id ?? null,
+            }),
+          ),
         );
 
         const primaryOffer = selectPrimaryOffer(flatBooksWithIds, displayTitle);

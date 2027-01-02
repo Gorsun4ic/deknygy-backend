@@ -18,7 +18,7 @@ export class ReadEatService {
         })
         .pipe(map((res) => res.data)),
     );
-    const apiResponse = ReadEatResponseDto.arrayToInstance(response.products);
+    const apiResponse = ReadEatResponseDto.arrayToInstance(response?.products);
     return formatReadEatResponse(apiResponse);
   }
 }
