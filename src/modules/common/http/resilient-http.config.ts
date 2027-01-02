@@ -1,3 +1,4 @@
+import { AsyncLocalStorage } from 'node:async_hooks';
 import type {
   AxiosError,
   AxiosInstance,
@@ -56,12 +57,56 @@ export function registerTransportHook(hook: TransportConfigHook | null): void {
   customTransportHook = hook;
 }
 
+const httpAbortSignalStore = new AsyncLocalStorage<AbortSignal>();
+
+export function runWithHttpAbortSignal<T>(
+  signal: AbortSignal,
+  fn: () => Promise<T>,
+): Promise<T> {
+  return httpAbortSignalStore.run(signal, fn);
+}
+
+export function getActiveHttpAbortSignal(): AbortSignal | undefined {
+  return httpAbortSignalStore.getStore();
+}
+
+function combineAbortSignals(
+  signals: Array<AbortSignal | undefined>,
+): AbortSignal | undefined {
+  const valid = signals.filter((s): s is AbortSignal => Boolean(s));
+  if (valid.length === 0) return undefined;
+  if (valid.length === 1) return valid[0];
+  const abortSignalWithAny = AbortSignal as typeof AbortSignal & {
+    any?: (input: AbortSignal[]) => AbortSignal;
+  };
+  if (typeof abortSignalWithAny.any === 'function') {
+    return abortSignalWithAny.any(valid);
+  }
+  return valid[0];
+}
+
+function createTimeoutAbortSignal(timeoutMs: number): AbortSignal | undefined {
+  if (!Number.isFinite(timeoutMs) || timeoutMs <= 0) {
+    return undefined;
+  }
+  const abortSignalWithTimeout = AbortSignal as typeof AbortSignal & {
+    timeout?: (ms: number) => AbortSignal;
+  };
+  if (typeof abortSignalWithTimeout.timeout === 'function') {
+    return abortSignalWithTimeout.timeout(timeoutMs);
+  }
+  return undefined;
+}
+
 export function getResilientHttpOptions(): ResilientHttpOptions {
   return {
-    timeoutMs: Number(process.env.API_TIMEOUT) || 5000,
-    maxRetries: Number(process.env.HTTP_RETRY_ATTEMPTS ?? 2),
+    timeoutMs:
+      Number(process.env.STORE_SCRAPER_TIMEOUT_MS) ||
+      Number(process.env.API_TIMEOUT) ||
+      3500,
+    maxRetries: Number(process.env.HTTP_RETRY_ATTEMPTS ?? 1),
     baseDelayMs: Number(process.env.HTTP_RETRY_BASE_DELAY_MS) || 300,
-    maxDelayMs: Number(process.env.HTTP_RETRY_MAX_DELAY_MS) || 2500,
+    maxDelayMs: Number(process.env.HTTP_RETRY_MAX_DELAY_MS) || 1500,
     userAgent: process.env.HTTP_USER_AGENT || DEFAULT_USER_AGENT,
     proxyUrl:
       process.env.OUTBOUND_PROXY_URL ||
@@ -242,6 +287,19 @@ export function attachResilientInterceptors(
       config.timeout = options.timeoutMs;
     }
 
+    const activeContextSignal = getActiveHttpAbortSignal();
+    const timeoutSignal = createTimeoutAbortSignal(config.timeout);
+    const existingSignal =
+      config.signal instanceof AbortSignal ? config.signal : undefined;
+    const mergedSignal = combineAbortSignals([
+      existingSignal,
+      activeContextSignal,
+      timeoutSignal,
+    ]);
+    if (mergedSignal) {
+      config.signal = mergedSignal;
+    }
+
     for (const [headerName, headerValue] of Object.entries(realisticHeaders)) {
       if (!config.headers.has(headerName)) {
         config.headers.set(headerName, headerValue);
@@ -283,7 +341,14 @@ export function attachResilientInterceptors(
     },
     async (error: AxiosError) => {
       const config = error.config as RetryableAxiosConfig | undefined;
-      if (!config || config.__skipRetry) {
+      const isAborted =
+        error.code === 'ERR_CANCELED' ||
+        error.name === 'AbortError' ||
+        error.name === 'TimeoutError' ||
+        Boolean(
+          config?.signal && 'aborted' in config.signal && config.signal.aborted,
+        );
+      if (!config || config.__skipRetry || isAborted) {
         return Promise.reject(error);
       }
 

@@ -28,7 +28,7 @@ export function formatNashformatResponse(
 
     const price = formatPrice(book?.price);
 
-    const link = `${BASE_URL}/${book?.link}`;
+    const link = `${BASE_URL.replace(/\/+$/, '')}/${String(book?.link ?? '').replace(/^\/+/, '')}`;
     const format = canonicalFormatToCode(
       classifyOfferFormat({
         title: book?.title,

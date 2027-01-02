@@ -13,8 +13,8 @@ import {
   deduplicateOffersByCanonicalUrl,
   resolveFormatConflict,
 } from './utils/offer-format.util';
-import { formatNashformatResponse } from '../search-providers/nashformat/lib/formatApiResponse';
-import { formatYakabooResponse } from '../search-providers/yakaboo-api/lib/formatApiResponse';
+import { mapNashformatResponseToBookInfo } from '../search-providers/nashformat/lib/formatApiResponse';
+import { mapYakabooResponseToBookInfo } from '../search-providers/yakaboo-api/lib/formatApiResponse';
 import { selectLowestValidInStockOffer } from '../price-alerts/price-alerts.service';
 import { type IBookInfo } from '../common/interfaces/api/book.info';
 
@@ -65,9 +65,8 @@ function createBooksServiceHarness(overrides?: {
   const catalogCache = new CatalogCacheService(
     prismaMock as never,
     redisMock as never,
-    logger,
   );
-  const authorCatalog = new AuthorCatalogService(prismaMock as never, logger);
+  const authorCatalog = new AuthorCatalogService(prismaMock as never);
 
   return new BooksService(
     {
@@ -110,15 +109,17 @@ describe('E-book/Audio Format Classification, Canonical URL Dedup & Paper-First 
       ).toBe('ebook');
 
       // Also verified through Nashformat adapter formatter
-      const parsed = formatNashformatResponse([
+      const parsed = mapNashformatResponseToBookInfo([
         {
-          id: 622451,
-          name: 'Державець',
-          author: 'Нікколо Макіавеллі',
-          url: 'ebook-derzhavets-622451',
-          price: 28,
-          visible: true,
-        },
+          data: {
+            title: 'Державець',
+            author: 'Нікколо Макіавеллі',
+            link: 'products/ebook-derzhavets-622451',
+            price: '28',
+            available: true,
+            format: 1,
+          },
+        } as never,
       ]);
       expect(parsed).toHaveLength(1);
       expect(parsed[0].link).toBe(
@@ -157,9 +158,9 @@ describe('E-book/Audio Format Classification, Canonical URL Dedup & Paper-First 
         'https://store.ua/books/derzhavets-pdf',
       ];
       for (const url of ebookUrls) {
-        expect(classifyOfferFormat({ title: 'Державець', url, format: 1 })).toBe(
-          'ebook',
-        );
+        expect(
+          classifyOfferFormat({ title: 'Державець', url, format: 1 }),
+        ).toBe('ebook');
       }
 
       const ebookTitles = [
@@ -231,21 +232,18 @@ describe('E-book/Audio Format Classification, Canonical URL Dedup & Paper-First 
     });
 
     it('applies classifyOfferFormat inside Yakaboo adapter formatter as well', () => {
-      const yakabooItems = formatYakabooResponse([
+      const yakabooItems = mapYakabooResponseToBookInfo([
         {
-          id: '1',
-          _source: {
-            sku: '1',
-            name: 'Державець (Електронна книга)',
-            url_path: 'ua/derzhavec-1886653.html',
-            final_price: 28,
+          source: {
+            title: 'Державець (Електронна книга)',
+            slug: 'ua/derzhavec-1886653',
             price: 28,
-            stock: { is_in_stock: true },
-            book_publisher: [{ label: 'Фоліо' }],
+            stock: [{ is_in_stock: true }],
+            book_publisher_label: [{ label: 'Фоліо' }],
             author_label: [{ label: 'Нікколо Макіавеллі' }],
-            product_type: 'Паперова',
+            book_publication_label: [{ option_id: 23769 }],
           },
-        },
+        } as never,
       ]);
       expect(yakabooItems).toHaveLength(1);
       expect(yakabooItems[0].format).toBe(2);
@@ -420,10 +418,30 @@ describe('E-book/Audio Format Classification, Canonical URL Dedup & Paper-First 
 
     it('sorts offers strictly paper -> ebook -> audio -> out-of-stock -> null price', () => {
       const sorted = [
-        { price: null, in_stock: true, format: 1 as const, url: 'https://a/null' },
-        { price: 90, in_stock: false, format: 1 as const, url: 'https://a/oos' },
-        { price: 45, in_stock: true, format: 3 as const, url: 'https://a/audio' },
-        { price: 28, in_stock: true, format: 2 as const, url: 'https://a/ebook' },
+        {
+          price: null,
+          in_stock: true,
+          format: 1 as const,
+          url: 'https://a/null',
+        },
+        {
+          price: 90,
+          in_stock: false,
+          format: 1 as const,
+          url: 'https://a/oos',
+        },
+        {
+          price: 45,
+          in_stock: true,
+          format: 3 as const,
+          url: 'https://a/audio',
+        },
+        {
+          price: 28,
+          in_stock: true,
+          format: 2 as const,
+          url: 'https://a/ebook',
+        },
         { price: 220, in_stock: true, format: 1 as const, url: 'https://a/p2' },
         { price: 180, in_stock: true, format: 1 as const, url: 'https://a/p1' },
       ].sort(compareOffersPaperFirst);

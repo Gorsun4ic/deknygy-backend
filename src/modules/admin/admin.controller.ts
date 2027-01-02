@@ -148,23 +148,43 @@ export class AdminController {
   @Post('search/debug')
   @HttpCode(HttpStatus.OK)
   async debugSearch(
-    @Body() body?: { query?: unknown },
+    @Body()
+    body?: {
+      query?: unknown;
+      force_refresh?: unknown;
+      bypass_cache?: unknown;
+    },
   ): Promise<SearchPipelineDebugResponse> {
     if (!this.booksService) {
       throw new ServiceUnavailableException('Search service is unavailable');
     }
-    return this.booksService.debugSearchPipeline(body?.query);
+    const bypassCache =
+      body?.force_refresh === true || body?.bypass_cache === true;
+    return bypassCache
+      ? this.booksService.debugSearchPipeline(body?.query, {
+          bypassCache: true,
+        })
+      : this.booksService.debugSearchPipeline(body?.query);
   }
 
   @Post('search/as-user')
   @HttpCode(HttpStatus.OK)
   async searchAsUser(
-    @Body() body?: { query?: unknown },
+    @Body()
+    body?: {
+      query?: unknown;
+      force_refresh?: unknown;
+      bypass_cache?: unknown;
+    },
   ): Promise<SearchAsUserResponse> {
     if (!this.booksService) {
       throw new ServiceUnavailableException('Search service is unavailable');
     }
-    return this.booksService.searchAsUser(body?.query);
+    const bypassCache =
+      body?.force_refresh === true || body?.bypass_cache === true;
+    return bypassCache
+      ? this.booksService.searchAsUser(body?.query, { bypassCache: true })
+      : this.booksService.searchAsUser(body?.query);
   }
 
   @Get('synonyms')

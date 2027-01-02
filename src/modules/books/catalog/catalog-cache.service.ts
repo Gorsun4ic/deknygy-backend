@@ -23,6 +23,7 @@ import {
   normalizeOfferPrice,
   normalizePublisherName,
 } from '../utils/publisher-enrichment.util';
+import { getFreshOfferTtlSeconds } from '../constants/cacheTTL';
 
 export interface CachedCatalogEntry extends IBookInfo {
   updatedAt: string;
@@ -69,14 +70,13 @@ export class CatalogCacheService {
     private readonly prisma: PrismaService,
     private readonly redisService: RedisService,
   ) {
-    this.freshTtlSeconds =
-      Number(process.env.CATALOG_CACHE_TTL_SECONDS) || 6 * 60 * 60;
+    this.freshTtlSeconds = getFreshOfferTtlSeconds();
     this.staleTtlSeconds =
       Number(process.env.CATALOG_STALE_TTL_SECONDS) || 7 * 24 * 60 * 60;
   }
 
   getFreshTtlSeconds(): number {
-    return this.freshTtlSeconds;
+    return getFreshOfferTtlSeconds();
   }
 
   private isFresh(updatedAtIso: string): boolean {
@@ -84,7 +84,7 @@ export class CatalogCacheService {
     if (Number.isNaN(updatedMs)) {
       return false;
     }
-    return Date.now() - updatedMs <= this.freshTtlSeconds * 1000;
+    return Date.now() - updatedMs <= this.getFreshTtlSeconds() * 1000;
   }
 
   private toBookInfo(

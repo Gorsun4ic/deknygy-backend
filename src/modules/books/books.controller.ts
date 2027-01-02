@@ -10,7 +10,11 @@ export class BooksController {
   async searchBook(
     @Query('query') query: string,
     @Query('telegramId') telegramId: bigint,
+    @Query('refresh') refresh?: string,
   ): Promise<any> {
-    return this.bookService.searchBook(telegramId, query);
+    const bypassCache = refresh === 'true' || refresh === '1';
+    return bypassCache
+      ? this.bookService.searchBook(telegramId, query, { bypassCache: true })
+      : this.bookService.searchBook(telegramId, query);
   }
 }
